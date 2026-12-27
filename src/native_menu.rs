@@ -1,5 +1,5 @@
 //! Windows Shell integration for the main window, on its OLE STA thread.
-//! The dark menu loads on a separate STA. Shift opens TrackPopupMenuEx. Handlers
+//! Prepared native popups run on a dedicated STA. Shift uses the main STA. Handlers
 //! supply the display strings, icons, dynamic submenus and command IDs.
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{cell::RefCell, path::Path};
@@ -75,6 +75,21 @@ unsafe extern "system" fn forward(
     _data: usize,
 ) -> LRESULT {
     unsafe {
+        if wp.0 == 0
+            && matches!(msg, WM_DRAWITEM | WM_MEASUREITEM)
+            && crate::menu_theme::handle(msg, lp)
+        {
+            return LRESULT(1);
+        }
+        struct StyleSub(Option<HMENU>);
+        impl Drop for StyleSub {
+            fn drop(&mut self) {
+                if let Some(menu) = self.0 {
+                    crate::menu_theme::apply(menu);
+                }
+            }
+        }
+        let _after = StyleSub((msg == WM_INITMENUPOPUP).then_some(HMENU(wp.0 as _)));
         if matches!(msg, WM_INITMENUPOPUP | WM_MENUCHAR)
             || (matches!(msg, WM_DRAWITEM | WM_MEASUREITEM) && wp.0 == 0)
         {
@@ -162,6 +177,50 @@ fn context(hwnd: HWND, dir: &Path, names: &[String]) -> Result<IContextMenu> {
                 view.GetItemObject(SVGIO_BACKGROUND)
             });
         }
+        selection(&folder, hwnd, names)
+    }
+}
+pub fn pointer(frame: &eframe::Frame, scale: f32) -> Option<eframe::egui::Pos2> {
+    let RawWindowHandle::Win32(handle) = frame.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    let mut pt = POINT::default();
+    unsafe {
+        GetCursorPos(&mut pt).ok()?;
+        windows::Win32::Graphics::Gdi::ScreenToClient(HWND(handle.hwnd.get() as _), &mut pt)
+            .ok()
+            .ok()?;
+    }
+    Some(eframe::egui::pos2(pt.x as f32 / scale, pt.y as f32 / scale))
+}
+pub fn drag(frame: &eframe::Frame, dir: &Path, names: &[String]) -> Result<()> {
+    use windows::Win32::System::{
+        Com::IDataObject,
+        Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE},
+    };
+    let bad = || Error::from_hresult(E_FAIL);
+    let RawWindowHandle::Win32(handle) = frame.window_handle().map_err(|_| bad())?.as_raw() else {
+        return Err(bad());
+    };
+    let hwnd = HWND(handle.hwnd.get() as _);
+    if names.is_empty() {
+        return Err(bad());
+    }
+    for n in names {
+        crate::files::valid_name(n).map_err(|_| bad())?;
+        crate::files::check(&dir.join(n)).map_err(|_| bad())?;
+    }
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(dir), None)?;
+        let folder: IShellFolder = item.BindToHandler(None, &BHID_SFObject)?;
+        let data: IDataObject = selection(&folder, hwnd, names)?;
+        SHDoDragDrop(Some(hwnd), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE)?;
+    }
+    Ok(())
+}
+fn selection<T: Interface>(folder: &IShellFolder, hwnd: HWND, names: &[String]) -> Result<T> {
+    let bad = || Error::from_hresult(E_FAIL);
+    unsafe {
         let mut ids = Vec::with_capacity(names.len());
         for name in names {
             let mut id = Pidl(std::ptr::null_mut());
@@ -247,6 +306,29 @@ pub fn show(
     }
     let cm = context(hwnd, dir, names)?;
     let menu = build(&cm, names.len() == 1, extended)?;
+    track(
+        hwnd,
+        dir,
+        names,
+        point,
+        cm,
+        menu,
+        (can_add, can_paste),
+        None,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn track(
+    hwnd: HWND,
+    dir: &Path,
+    names: &[String],
+    point: POINT,
+    cm: IContextMenu,
+    menu: Menu,
+    options: (bool, bool),
+    owner: Option<HWND>,
+) -> Result<Action> {
+    let (can_add, can_paste) = options;
     let folder = names.len() == 1 && dir.join(&names[0]).is_dir();
     let id = unsafe {
         AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
@@ -276,6 +358,11 @@ pub fn show(
             w!("Меню RustyFiles Lite\tAlt + ПКМ"),
         )?;
         let _hook = Hook::install(hwnd, &cm)?;
+        let dark = owner.is_some();
+        let _theme = dark.then(|| crate::menu_theme::install(hwnd, menu.0));
+        if dark {
+            let _ = SetForegroundWindow(hwnd);
+        }
         TrackPopupMenuEx(
             menu.0,
             (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
@@ -295,7 +382,7 @@ pub fn show(
         FIRST..=LAST => (id - FIRST) as usize,
         _ => return Err(Error::from_hresult(E_FAIL)),
     };
-    invoke(&cm, hwnd, dir, names.len(), offset, point)
+    invoke(&cm, owner.unwrap_or(hwnd), dir, names.len(), offset, point)
 }
 fn invoke(
     cm: &IContextMenu,
@@ -356,6 +443,7 @@ pub struct Page {
     pub entries: Vec<Item>,
 }
 enum Request {
+    Popup(POINT, bool, bool, Sender<Result<Action>>),
     Enter(usize),
     Back,
     Invoke(usize, Sender<Result<Action>>),
@@ -380,6 +468,28 @@ impl Session {
         self.generation += 1;
         self.loading = false;
     }
+    pub fn popup(
+        &self,
+        frame: &eframe::Frame,
+        point: eframe::egui::Pos2,
+        add: bool,
+        paste: bool,
+    ) -> Receiver<Result<Action>> {
+        let (tx, rx) = mpsc::channel();
+        let mut pt = POINT {
+            x: point.x.round() as _,
+            y: point.y.round() as _,
+        };
+        if let Ok(RawWindowHandle::Win32(handle)) = frame.window_handle().map(|h| h.as_raw())
+            && unsafe {
+                windows::Win32::Graphics::Gdi::ClientToScreen(HWND(handle.hwnd.get() as _), &mut pt)
+            }
+            .as_bool()
+        {
+            let _ = self.tx.send(Request::Popup(pt, add, paste, tx));
+        }
+        rx
+    }
     pub fn browse(&mut self, index: Option<usize>) {
         self.loading = true;
         let _ = self.tx.send(index.map_or(Request::Back, Request::Enter));
@@ -398,14 +508,136 @@ struct Work {
     requests: Receiver<Request>,
     pages: Sender<Option<Page>>,
 }
+
+// Keep at most one live Shell session. An extension can expose different
+// commands even for two files with the same suffix; never reuse an HMENU
+// across different targets, selections, folder refreshes or clipboard states.
+#[derive(PartialEq, Eq)]
+pub struct Target {
+    pub dir: PathBuf,
+    pub names: Vec<String>,
+    generation: u64,
+    clipboard: u32,
+}
+impl Target {
+    fn new(t: &crate::model::Tab, names: Vec<String>) -> Self {
+        Self {
+            dir: t.path.clone(),
+            names,
+            generation: t.generation,
+            clipboard: unsafe {
+                windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+            },
+        }
+    }
+    pub fn selected(t: &crate::model::Tab) -> Self {
+        Self::new(t, t.names())
+    }
+    pub fn hovered(t: &crate::model::Tab, entry: Option<usize>) -> Option<Self> {
+        let Some(i) = entry else {
+            return Some(Self::new(t, Vec::new()));
+        };
+        let e = &t.all[i];
+        if e.is_symlink() || e.is_cloud_placeholder() {
+            return None;
+        }
+        if t.selected.contains(&i) {
+            if t.selected.len() > 128 {
+                return None;
+            }
+            return Some(Self::selected(t));
+        }
+        Some(Self::new(t, vec![e.name.to_string()]))
+    }
+}
+const DWELL: f64 = 0.030;
+const MAX_AGE: f64 = 8.;
+pub struct Preparation {
+    target: Target,
+    since: f64,
+    session: Option<Session>,
+}
+impl Preparation {
+    pub fn open(slot: &mut Option<Self>, target: &Target, now: f64) -> Option<Session> {
+        let job = slot.take()?;
+        if job.target != *target || now - job.since > MAX_AGE {
+            return None;
+        }
+        let mut session = job.session?;
+        session.poll();
+        if session.loading || session.page.is_some() {
+            Some(session)
+        } else {
+            None
+        }
+    }
+
+    pub fn update(
+        slot: &mut Option<Self>,
+        target: Option<Target>,
+        ctx: &Context,
+        now: f64,
+        immediate: bool,
+        begin: impl FnOnce(&Target) -> Option<Session>,
+    ) {
+        let Some(target) = target else {
+            *slot = None;
+            return;
+        };
+        if slot.as_ref().is_none_or(|old| old.target != target) {
+            *slot = Some(Self {
+                target,
+                since: now,
+                session: None,
+            });
+        }
+        let job = slot.as_mut().unwrap();
+        let age = now - job.since;
+        if age > MAX_AGE {
+            job.session = None;
+            if !immediate {
+                return;
+            }
+            job.since = now;
+        }
+        if job.session.is_some() {
+            return;
+        }
+        if !immediate && age < DWELL {
+            ctx.request_repaint_after(Duration::from_secs_f64(DWELL - age));
+            return;
+        }
+        job.session = begin(&job.target);
+        ctx.request_repaint_after(Duration::from_secs_f64(MAX_AGE));
+    }
+}
+
+// Pay the one-time COM extension initialization cost on the Shell thread.
+// Query a tiny temporary JPEG, without touching user files or invoking commands.
+fn warm_up() {
+    let Ok(temp) = tempfile::tempdir() else {
+        return;
+    };
+    let name = "preview.jpg";
+    if image::RgbImage::new(1, 1)
+        .save(temp.path().join(name))
+        .is_ok()
+        && let Ok(cm) = context(HWND::default(), temp.path(), &[name.to_owned()])
+    {
+        let _ = build(&cm, true, false);
+    }
+}
 pub struct Loader(Sender<Work>);
 impl Loader {
-    pub fn start() -> Option<Self> {
+    pub fn start(preload: bool) -> Option<Self> {
         let (tx, rx) = mpsc::channel::<Work>();
         std::thread::Builder::new()
             .name("Shell menus".into())
             .spawn(move || {
                 let Ok(_apt) = Apartment::start() else { return };
+                if preload {
+                    warm_up();
+                }
                 while let Some(work) = receive(&rx) {
                     let ctx = work.ctx.clone();
                     if matches!(
@@ -579,6 +811,58 @@ fn serve(work: &Work) -> Result<()> {
         work.ctx.request_repaint();
         match receive(&work.requests) {
             None => return Ok(()),
+            Some(Request::Popup(pt, add, paste, reply)) => {
+                let result = (|| {
+                    crate::files::check(&work.dir).map_err(|_| Error::from_hresult(E_FAIL))?;
+                    for n in &work.names {
+                        crate::files::check(&work.dir.join(n))
+                            .map_err(|_| Error::from_hresult(E_FAIL))?;
+                    }
+                    // The popup must be owned by the STA that queried this menu.
+                    struct Host(HWND);
+                    impl Drop for Host {
+                        fn drop(&mut self) {
+                            unsafe {
+                                let _ = DestroyWindow(self.0);
+                            }
+                        }
+                    }
+                    let host = Host(unsafe {
+                        CreateWindowExW(
+                            WS_EX_TOOLWINDOW,
+                            w!("STATIC"),
+                            None,
+                            WS_POPUP,
+                            pt.x,
+                            pt.y,
+                            0,
+                            0,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )?
+                    });
+                    let result = track(
+                        host.0,
+                        &work.dir,
+                        &work.names,
+                        pt,
+                        cm,
+                        menu,
+                        (add, paste),
+                        Some(hwnd),
+                    );
+                    unsafe {
+                        if GetForegroundWindow() == host.0 {
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                    }
+                    result
+                })();
+                let _ = reply.send(result);
+                return Ok(());
+            }
             Some(Request::Back) => {
                 if stack.len() > 1 {
                     stack.pop();
@@ -603,6 +887,15 @@ fn serve(work: &Work) -> Result<()> {
                 if let Some(&(index, id, false, true)) = keys.get(row)
                     && unsafe { GetMenuItemID(*current, index) } == id
                 {
+                    // A prepared selection can disappear while the menu is idle.
+                    if crate::files::check(&work.dir).is_err()
+                        || work
+                            .names
+                            .iter()
+                            .any(|name| crate::files::check(&work.dir.join(name)).is_err())
+                    {
+                        return Err(Error::from_hresult(E_FAIL));
+                    }
                     let mut pt = POINT::default();
                     unsafe {
                         GetCursorPos(&mut pt)?;
@@ -688,6 +981,92 @@ mod tests {
         assert_eq!(next.page.unwrap().title, "next");
     }
 
+    fn target(name: &str) -> Target {
+        Target {
+            dir: "test".into(),
+            names: vec![name.into()],
+            generation: 1,
+            clipboard: 9,
+        }
+    }
+    fn ready(_: &Target) -> Option<Session> {
+        let (tx, _) = mpsc::channel();
+        let (pages, rx) = mpsc::channel();
+        pages
+            .send(Some(Page {
+                title: String::new(),
+                entries: vec![],
+            }))
+            .unwrap();
+        Some(Session {
+            tx,
+            rx,
+            page: None,
+            loading: true,
+            generation: 0,
+        })
+    }
+
+    #[test]
+    fn prefetch_debounces_and_delivers_the_full_first_page() {
+        let ctx = Context::default();
+        let mut slot = None;
+        let skip = |_: &Target| -> Option<Session> { panic!("unexpected Windows request") };
+        Preparation::update(&mut slot, Some(target("x.jpg")), &ctx, 0., false, skip);
+        Preparation::update(&mut slot, Some(target("y.jpg")), &ctx, 0.1, false, skip);
+        Preparation::update(&mut slot, Some(target("y.jpg")), &ctx, 0.11, false, skip);
+        Preparation::update(&mut slot, Some(target("y.jpg")), &ctx, 0.16, false, ready);
+        Preparation::update(&mut slot, Some(target("y.jpg")), &ctx, 0.2, true, skip);
+        let s = Preparation::open(&mut slot, &target("y.jpg"), 0.25).unwrap();
+        assert!(!s.loading && s.page.is_some());
+        assert!(slot.is_none());
+    }
+    #[test]
+    fn stale_menu_is_never_reused() {
+        let ctx = Context::default();
+        let mut slot = None;
+        for i in 0..6 {
+            Preparation::update(&mut slot, Some(target("x.jpg")), &ctx, 0., true, ready);
+            let mut to = target("x.jpg");
+            let mut now = 0.1;
+            match i {
+                0 => to.names = vec!["y.jpg".into()],
+                1 => to.names.push("y.jpg".into()),
+                2 => to.dir = "other".into(),
+                3 => to.generation += 1,
+                4 => to.clipboard += 1,
+                _ => now = MAX_AGE + 0.5,
+            }
+            assert!(Preparation::open(&mut slot, &to, now).is_none());
+        }
+    }
+    #[test]
+    fn mouse_down_starts_work_that_click_can_reuse() {
+        let ctx = Context::default();
+        let mut slot = None;
+        let (tx, _) = mpsc::channel();
+        let (pages, rx) = mpsc::channel();
+        Preparation::update(&mut slot, Some(target("x.jpg")), &ctx, 0., true, |_| {
+            Some(Session {
+                tx,
+                rx,
+                page: None,
+                loading: true,
+                generation: 0,
+            })
+        });
+        let mut s = Preparation::open(&mut slot, &target("x.jpg"), 0.01).unwrap();
+        assert!(s.loading);
+        pages
+            .send(Some(Page {
+                title: "file".into(),
+                entries: vec![],
+            }))
+            .unwrap();
+        s.poll();
+        assert_eq!(s.page.unwrap().title, "file");
+    }
+
     // Shell extensions and available verbs vary by machine. Run only on a
     // desktop with a configured Shell, never invoke any third-party commands.
     #[test]
@@ -745,5 +1124,34 @@ mod tests {
             println!("{names:?} {count} {}", labels.join(" / "));
             assert!(!labels.is_empty());
         }
+    }
+}
+
+#[test]
+#[ignore = "requires Windows Shell OLE"]
+fn drag_source_exposes_file_list() {
+    use windows::Win32::System::{
+        Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL},
+        Ole::CF_HDROP,
+    };
+    let _ole = Apartment::start().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let names = vec![String::from("a.txt"), String::from("пример.txt")];
+    for n in &names {
+        std::fs::write(dir.path().join(n), b"drag").unwrap();
+    }
+    unsafe {
+        let item: IShellItem =
+            SHCreateItemFromParsingName(&HSTRING::from(dir.path()), None).unwrap();
+        let folder: IShellFolder = item.BindToHandler(None, &BHID_SFObject).unwrap();
+        let data: IDataObject = selection(&folder, HWND::default(), &names).unwrap();
+        let spec = FORMATETC {
+            cfFormat: CF_HDROP.0,
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as _,
+            ..Default::default()
+        };
+        data.QueryGetData(&spec).ok().unwrap();
     }
 }

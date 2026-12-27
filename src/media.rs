@@ -9,11 +9,14 @@ use std::{
     sync::mpsc::Receiver,
 };
 
+fn video(ext: &str) -> bool {
+    matches!(ext, "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v" | "wmv")
+}
 pub fn supported(e: &Entry) -> bool {
     !e.is_dir()
         && !e.is_symlink()
         && !e.is_cloud_placeholder()
-        && matches!(e.ext.as_ref(), "jpg" | "jpeg" | "png" | "webp")
+        && (video(&e.ext) || matches!(e.ext.as_ref(), "jpg" | "jpeg" | "png" | "webp"))
 }
 pub struct Photo {
     pub texture: TextureHandle,
@@ -66,6 +69,14 @@ impl Cache {
 pub fn decode(path: &Path) -> io::Result<Decoded> {
     const LIMIT: u64 = 24 * 1024 * 1024;
     let m = files::check(path)?;
+    if m.is_file()
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| video(&s.to_ascii_lowercase()))
+    {
+        return video_frame(path);
+    }
     if !m.is_file() || m.len() > LIMIT {
         return Err(io::Error::other("Файл больше 24 МБ"));
     }
@@ -76,6 +87,9 @@ pub fn decode(path: &Path) -> io::Result<Decoded> {
     if buffer.len() as u64 > LIMIT {
         return Err(io::Error::other("Превышен размер файла"));
     }
+    decode_bytes(buffer)
+}
+pub fn decode_bytes(buffer: Vec<u8>) -> io::Result<Decoded> {
     let mut reader = image::ImageReader::new(io::Cursor::new(buffer)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
@@ -173,4 +187,72 @@ pub fn benchmark() -> io::Result<[f64; 4]> {
     let fourth = ms(start);
     temp.close()?;
     Ok([first, second, third, fourth])
+}
+
+// Ask Windows for a still. No external player, shell command or playback.
+fn video_frame(path: &Path) -> io::Result<Decoded> {
+    use windows::{
+        Win32::{Foundation::SIZE, Graphics::Gdi::*, UI::Shell::*},
+        core::HSTRING,
+    };
+    let _ole = crate::native_menu::Apartment::start().map_err(io::Error::other)?;
+    let bad = || io::Error::other("Нет кадра видео");
+    unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(&HSTRING::from(path), None).map_err(|_| bad())?;
+        let bitmap = factory
+            .GetImage(SIZE { cx: 420, cy: 340 }, SIIGBF_THUMBNAILONLY)
+            .map_err(|_| bad())?;
+        let result = (|| {
+            let mut bm = BITMAP::default();
+            if GetObjectW(
+                bitmap.into(),
+                size_of::<BITMAP>() as _,
+                Some((&raw mut bm).cast()),
+            ) == 0
+            {
+                return Err(bad());
+            }
+            let (w, h) = (bm.bmWidth, bm.bmHeight);
+            if !(1..=1024).contains(&w) || !(1..=1024).contains(&h) {
+                return Err(bad());
+            }
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as _,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            let dc = GetDC(None);
+            let rows = GetDIBits(
+                dc,
+                bitmap,
+                0,
+                h as _,
+                Some(pixels.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            ReleaseDC(None, dc);
+            if rows != h {
+                return Err(bad());
+            }
+            for p in pixels.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+                p[3] = 255;
+            }
+            Ok((
+                ColorImage::from_rgba_unmultiplied([w as _, h as _], &pixels),
+                "Кадр видео".into(),
+            ))
+        })();
+        let _ = DeleteObject(bitmap.into());
+        result
+    }
 }

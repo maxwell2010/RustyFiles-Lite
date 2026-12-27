@@ -237,7 +237,26 @@ type Output<T> = Receiver<Result<T, String>>;
 #[derive(Default)]
 pub struct Shell {
     pub menu: Option<Pos2>,
+    pub drag: Option<(PathBuf, Vec<String>)>,
+    pub drop_point: Option<Pos2>,
+    pub drop_folder: Option<PathBuf>,
+    pub hover_preview: bool,
+    hover_since: Option<(Id, f64)>,
+    hovered: bool,
+    pub end_drag: bool,
+    preview: Option<(String, Output<crate::archive::Preview>)>,
+    document: Option<(String, crate::archive::Preview)>,
     pub windows_menu: bool,
+    pub native_dark: bool,
+    pub waiting: Option<(
+        Pos2,
+        crate::native_menu::Target,
+        crate::native_menu::Session,
+    )>,
+    pub popup_position: Option<Pos2>,
+    pub preload: bool,
+    pub hover_target: Option<crate::native_menu::Target>,
+    pub prepared: Option<crate::native_menu::Preparation>,
     pub native_available: bool,
     pub loader: Option<crate::native_menu::Loader>,
     pub session: Option<crate::native_menu::Session>,
@@ -267,9 +286,23 @@ pub struct Shell {
 }
 
 impl Shell {
+    fn open_archive_file(&mut self, ctx: &Context, path: PathBuf) {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let texture_ctx = ctx.clone();
+        self.preview = Some((
+            name,
+            model::run(ctx, move || crate::archive::preview(&path, &texture_ctx)),
+        ));
+    }
     pub fn new(drives: &[PathBuf]) -> Self {
         let mut s = Self {
             tile: 177.,
+            native_dark: true,
+            hover_preview: true,
             auto_gallery: true,
             ..Self::default()
         };
@@ -942,6 +975,9 @@ impl Desk {
         if t.selected.is_empty() {
             return;
         }
+        if t.archive && action != Action::Copy {
+            return;
+        }
         self.shell.clipboard = Some((action, t.path.clone(), t.names()));
         self.status = format!(
             "Выбрано {}. Откройте папку назначения и нажмите «Вставить».",
@@ -955,7 +991,7 @@ impl Desk {
         }
         if let Some((action, source, names)) = &self.shell.clipboard {
             let tab = self.panes[self.active].current();
-            if !tab.ready() {
+            if tab.archive || !tab.ready() {
                 return;
             }
             self.pending = Some(Job {
@@ -1260,7 +1296,10 @@ impl Desk {
         let ctx = ui.ctx().clone();
         let tab = self.panes[self.active].current();
         let count = tab.selected.len();
-        let folder = count == 1 && tab.all[*tab.selected.first().unwrap()].is_dir();
+        let folder = count == 1 && {
+            let e = &tab.all[*tab.selected.first().unwrap()];
+            e.is_dir() || (!tab.archive && e.ext.as_ref() == "zip")
+        };
         use FileCommand::*;
         let choice = if self.shell.session.is_some() {
             self.themed_menu(ui, pos, count, folder)
@@ -1352,23 +1391,37 @@ impl Desk {
                         );
                     }
                     ui.separator();
-                    row(ui, Cut, 0xe8c6, "Вырезать", "Ctrl+X", true);
+                    row(ui, Cut, 0xe8c6, "Вырезать", "Ctrl+X", !tab.archive);
                     row(ui, Copy, 0xe8c8, "Копировать", "Ctrl+C", true);
                     row(ui, PathText, 0xe72d, "Копировать путь", "", true);
-                    row(ui, Rename, 0xe8ac, "Переименовать", "F2", count == 1);
+                    row(
+                        ui,
+                        Rename,
+                        0xe8ac,
+                        "Переименовать",
+                        "F2",
+                        !tab.archive && count == 1,
+                    );
                     row(ui, Tag, 0xe8ec, "Назначить метку", "", true);
                     ui.separator();
                     row(ui, Info, 0xe946, "Свойства", "", count == 1);
-                    row(ui, Trash, 0xe74d, "В корзину", "Del", true);
+                    row(ui, Trash, 0xe74d, "В корзину", "Del", !tab.archive);
                 } else {
-                    row(ui, New, 0xe8f4, "Новая папка", "F7", tab.ready());
+                    row(
+                        ui,
+                        New,
+                        0xe8f4,
+                        "Новая папка",
+                        "F7",
+                        !tab.archive && tab.ready(),
+                    );
                     row(
                         ui,
                         Paste,
                         0xe77f,
                         "Вставить",
                         "Ctrl+V",
-                        tab.ready() && self.shell.clipboard.is_some(),
+                        !tab.archive && tab.ready() && self.shell.clipboard.is_some(),
                     );
                     row(ui, PathText, 0xe72d, "Копировать путь", "", true);
                     ui.separator();
@@ -1418,6 +1471,10 @@ impl Desk {
                     pane.tab().navigate(&ctx, path);
                     self.shell.tag = None;
                     self.status.clear();
+                } else if tab.archive {
+                    self.shell.open_archive_file(&ctx, path);
+                    self.status = "Чтение ZIP…".into();
+                    self.failed = false;
                 } else if let Err(e) = files::open_document(&path) {
                     self.failed = true;
                     self.status = e.to_string();
@@ -1462,12 +1519,16 @@ impl Desk {
         let n = tab.selected.len();
         let free = self.working.is_none();
         let buttons = [
-            (0xe8c6, "Вырезать   Ctrl+X", n > 0),
+            (0xe8c6, "Вырезать   Ctrl+X", !tab.archive && n > 0),
             (0xe8c8, "Копировать   Ctrl+C", n > 0),
-            (0xe77f, "Вставить   Ctrl+V", self.shell.clipboard.is_some()),
-            (0xe8ac, "Переименовать   F2", n == 1),
+            (
+                0xe77f,
+                "Вставить   Ctrl+V",
+                !tab.archive && self.shell.clipboard.is_some(),
+            ),
+            (0xe8ac, "Переименовать   F2", !tab.archive && n == 1),
             (0xe72d, "Копировать путь", true),
-            (0xe74d, "В корзину   Del", n > 0),
+            (0xe74d, "В корзину   Del", !tab.archive && n > 0),
             (0xe8ec, "Назначить метку", n > 0),
             (0xe90f, "Настройки и тест скорости", true),
         ];
@@ -1581,7 +1642,9 @@ impl Desk {
             let area = rect(x, y, w, w * 0.83);
             fill(ui, area, rgb(0x1e1e20), 6);
             let mut info = None;
-            if let Some(photo) = self.shell.cache.get(&ctx, &t.path, e) {
+            if !t.archive
+                && let Some(photo) = self.shell.cache.get(&ctx, &t.path, e)
+            {
                 thumb(ui, area, photo);
                 info = Some(photo.info.clone());
             } else {
@@ -1614,8 +1677,14 @@ impl Desk {
                         .and_then(|v| v.split_once(" · "))
                         .map(|(_, bits)| bits.into()),
                 ),
-                ("Изменён", Some(format::datetime_full(e.modified_ms))),
-                ("Создан", Some(format::datetime_full(e.created_ms))),
+                (
+                    "Изменён",
+                    (!t.archive).then(|| format::datetime_full(e.modified_ms)),
+                ),
+                (
+                    "Создан",
+                    (!t.archive).then(|| format::datetime_full(e.created_ms)),
+                ),
                 ("Папка", Some(t.path.display().to_string())),
             ] {
                 let Some(value) = value else { continue };
@@ -1626,7 +1695,7 @@ impl Desk {
                 y += 24.;
             }
             y += 10.;
-            if !e.is_symlink() && self.shell.calc.is_none() {
+            if !t.archive && !e.is_symlink() && self.shell.calc.is_none() {
                 let text = if e.is_dir() {
                     "Размер папки"
                 } else {
@@ -1842,6 +1911,21 @@ impl Desk {
                     "Контекстное меню Windows с расширениями программ",
                 ),
             );
+            ui.add_enabled(
+                self.shell.windows_menu,
+                Checkbox::new(
+                    &mut self.shell.preload,
+                    "Готовить команды Windows при наведении",
+                ),
+            );
+            ui.checkbox(
+                &mut self.shell.native_dark,
+                "Нативное тёмное меню со всеми командами Windows",
+            );
+            ui.checkbox(
+                &mut self.shell.hover_preview,
+                "Предпросмотр фото и видео при наведении",
+            );
             ui.label(RichText::new("Shift + ПКМ открывает классическое меню Windows. Alt + ПКМ открывает меню Lite без расширений.").color(SUB));
             if self.failed {
                 ui.colored_label(RED, &self.status);
@@ -1853,6 +1937,22 @@ impl Desk {
     }
 
     pub fn draw(&mut self, ctx: &Context) {
+        if let Some((name, task)) = &self.shell.preview
+            && let Ok(result) = task.try_recv()
+        {
+            self.status.clear();
+            match result {
+                Ok(doc) => self.shell.document = Some((name.clone(), doc)),
+                Err(e) => {
+                    self.failed = true;
+                    self.status = e;
+                }
+            }
+            self.shell.preview = None;
+        }
+        self.shell.hovered = false;
+        self.shell.hover_target = None;
+        self.shell.drop_folder = None;
         self.poll(ctx);
         self.shell.cache.poll(ctx);
         if let Some((path, rx)) = &self.shell.calc
@@ -1899,7 +1999,7 @@ impl Desk {
         if self.shell.seen.as_ref() != Some(&tab.path) && tab.ready() {
             self.shell.seen = Some(tab.path.clone());
             self.shell.tag = None;
-            if self.shell.auto_gallery && !self.shell.split {
+            if self.shell.auto_gallery && !self.shell.split && !tab.archive {
                 let pictures = tab
                     .rows
                     .iter()
@@ -1911,12 +2011,19 @@ impl Desk {
         }
         let focus = if std::mem::take(&mut self.want_path) {
             Some("path")
-        } else if self.shell.show_tags || self.shell.settings || self.shell.menu.is_some() {
+        } else if self.shell.document.is_some()
+            || self.shell.show_tags
+            || self.shell.settings
+            || self.shell.menu.is_some()
+        {
             None
         } else {
             self.keys(ctx)
         };
         if !ctx.wants_keyboard_input()
+            && self.shell.running.is_none()
+            && self.shell.waiting.is_none()
+            && self.shell.document.is_none()
             && self.pending.is_none()
             && self.working.is_none()
             && !self.shell.settings
@@ -2024,14 +2131,23 @@ impl Desk {
                         {
                             self.active = n;
                         }
+                        let drop_here = self.shell.drop_point.is_some_and(|p| content.contains(p));
+                        if drop_here && tab.ready() && !tab.archive {
+                            self.shell.drop_folder = Some(tab.path.clone());
+                            stroke(ui, content, LILAC, 5);
+                        }
                         let mut body = child(ui, content, ("body", n, self.panes[n].index));
                         let tab = self.panes[n].tab();
                         if let Some(i) = listing(&mut body, content, tab, &mut self.shell, marks) {
                             let path = tab.path.join(tab.all[i].name.as_ref());
-                            if tab.all[i].is_dir() {
+                            if tab.all[i].is_dir() || (!tab.archive && crate::archive::zip(&path)) {
                                 tab.navigate(ctx, path);
                                 self.status.clear();
                                 self.shell.tag = None;
+                            } else if tab.archive {
+                                self.shell.open_archive_file(ctx, path);
+                                self.status = "Чтение ZIP…".into();
+                                self.failed = false;
                             } else if let Err(e) = files::open_document(&path) {
                                 self.failed = true;
                                 self.status = e.to_string();
@@ -2075,6 +2191,8 @@ impl Desk {
                     );
                     let status = if self.shell.tag.is_some() {
                         "Фильтр по метке. Нажмите метку ещё раз для сброса."
+                    } else if t.archive && self.status.is_empty() {
+                        "ZIP · Только чтение · Ctrl+C для извлечения"
                     } else {
                         &self.status
                     };
@@ -2096,9 +2214,53 @@ impl Desk {
                 window_edges(ctx, bounds);
                 if self.pending.is_some() || self.shell.show_tags || self.working.is_some() {
                     self.shell.native_request = None;
+                } else if let Some((pos, false)) = self.shell.native_request
+                    && !self.shell.native_dark
+                    && self.shell.prepared.is_some()
+                    && let Some(session) = crate::native_menu::Preparation::open(
+                        &mut self.shell.prepared,
+                        &crate::native_menu::Target::selected(self.panes[self.active].current()),
+                        ctx.input(|i| i.time),
+                    )
+                {
+                    // Render an already prepared menu in the release frame.
+                    self.shell.native_request = None;
+                    self.shell.menu = Some(pos);
+                    self.shell.session = Some(session);
+                }
+                if !self.shell.hovered {
+                    self.shell.hover_since = None;
                 }
                 self.file_menu(ui);
             });
+        if self.pending.is_none()
+            && self.working.is_none()
+            && !self.shell.show_tags
+            && !self.shell.settings
+            && let Some(target) = self.shell.drop_folder.take()
+        {
+            let paths = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .collect::<Option<Vec<_>>>()
+            });
+            if let Some(paths) = paths
+                && !paths.is_empty()
+            {
+                match files::drop_job(&paths, target) {
+                    Ok(job) => {
+                        self.pending = Some(job);
+                        self.first = true;
+                    }
+                    Err(e) => {
+                        self.status = e.to_string();
+                        self.failed = true;
+                    }
+                }
+            }
+        }
         if self.shell.show_tags {
             let mut selected = None;
             let response = Modal::new(Id::new("tags")).show(ctx, |ui| {
@@ -2128,6 +2290,28 @@ impl Desk {
             }
             if response.should_close() {
                 self.shell.show_tags = false;
+            }
+        }
+        if let Some((name, doc)) = &self.shell.document {
+            let mut close = false;
+            let response = Modal::new(Id::new("zip-preview")).show(ctx, |ui| {
+                ui.set_width(580.);
+                ui.strong(name);
+                ui.separator();
+                ScrollArea::both()
+                    .max_height((ctx.screen_rect().height() - 190.).max(200.))
+                    .show(ui, |ui| match doc {
+                        crate::archive::Preview::Text(value) => {
+                            ui.monospace(value);
+                        }
+                        crate::archive::Preview::Image(texture) => {
+                            ui.image(texture);
+                        }
+                    });
+                close = ui.button("Закрыть").clicked();
+            });
+            if close || response.should_close() {
+                self.shell.document = None;
             }
         }
         self.dialog(ctx);
@@ -2214,6 +2398,27 @@ fn listing(
         fill(ui, rect(r.left(), r.top() + 31., r.width(), 1.), LINE, 0);
         files.min.y += 34.;
     }
+    let predict = !t.archive
+        && s.preload
+        && s.windows_menu
+        && s.menu.is_none()
+        && t.ready()
+        && ui.rect_contains_pointer(files)
+        && ctx.input(|i| {
+            i.focused
+                && !i.modifiers.alt
+                && !i.modifiers.shift
+                && !i.pointer.primary_down()
+                && i.smooth_scroll_delta == Vec2::ZERO
+        });
+    let hover_pos = if predict {
+        ctx.pointer_hover_pos()
+    } else {
+        None
+    };
+    if predict {
+        s.hover_target = crate::native_menu::Target::hovered(t, None);
+    }
     let menu_point =
         if ui.rect_contains_pointer(files) && ctx.input(|i| i.pointer.secondary_clicked()) {
             ctx.pointer_interact_pos()
@@ -2223,7 +2428,7 @@ fn listing(
     if let Some(pos) = menu_point {
         let keys = ctx.input(|i| i.modifiers);
         s.session = None;
-        if s.windows_menu && !keys.alt && t.ready() && s.running.is_none() {
+        if !t.archive && s.windows_menu && !keys.alt && t.ready() && s.running.is_none() {
             s.menu = None;
             s.native_request = Some((pos, keys.shift));
         } else {
@@ -2289,7 +2494,21 @@ fn listing(
                 let i = t.rows[pos];
                 let area = rect(rr.left() + col as f32 * width, rr.top(), width, rh)
                     .shrink2(if gallery { vec2(4., 4.) } else { vec2(4., 0.) });
-                let resp = ui.interact(area, ui.id().with(("entry", i)), Sense::click());
+                let resp = ui.interact(area, ui.id().with(("entry", i)), Sense::click_and_drag());
+                if !t.archive && resp.drag_started_by(PointerButton::Primary) {
+                    if !t.selected.contains(&i) {
+                        t.select(pos, false, false);
+                    }
+                    s.drag = Some((t.path.clone(), t.names()));
+                }
+                if !t.archive
+                    && t.all[i].is_dir()
+                    && s.drop_point
+                        .is_some_and(|p| area.contains(p) && files.contains(p))
+                {
+                    s.drop_folder = Some(t.path.join(t.all[i].name.as_ref()));
+                    stroke(ui, area, LILAC, 4);
+                }
                 if menu_point.is_some_and(|p| area.contains(p)) {
                     on_entry = true;
                     if !t.selected.contains(&i) {
@@ -2303,7 +2522,41 @@ fn listing(
                         open = Some(i);
                     }
                 }
+                if hover_pos.is_some_and(|p| area.contains(p)) {
+                    s.hover_target = crate::native_menu::Target::hovered(t, Some(i));
+                }
                 let e = &t.all[i];
+                if s.hover_preview
+                    && !t.archive
+                    && s.menu.is_none()
+                    && media::supported(e)
+                    && resp.hovered()
+                    && s.running.is_none()
+                    && s.waiting.is_none()
+                    && ctx.input(|i| i.focused && !i.pointer.any_down())
+                {
+                    s.hovered = true;
+                    let now = ctx.input(|i| i.time);
+                    let id = resp.id.with(t.generation);
+                    let (_, start) = *s.hover_since.get_or_insert((id, now));
+                    if s.hover_since.is_some_and(|(key, _)| key != id) {
+                        s.hover_since = Some((id, now));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(450));
+                    } else if now - start < 0.45 {
+                        ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                            0.45 - (now - start),
+                        ));
+                    } else if !t.archive
+                        && let Some(photo) = s.cache.get(&ctx, &t.path, e)
+                    {
+                        Tooltip::for_widget(&resp).at_pointer().gap(18.).show(|ui| {
+                            let size = photo.texture.size_vec2();
+                            let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+                            thumb(ui, area, photo);
+                            ui.label(format!("{}    {}", e.shown(), photo.info));
+                        });
+                    }
+                }
                 let sel = t.selected.contains(&i);
                 if sel || resp.hovered() {
                     fill(ui, area, if sel { rgb(0x262528) } else { HOVER }, 5);
@@ -2320,7 +2573,9 @@ fn listing(
                 }
                 if gallery {
                     let img = rect(x + 10., y + 5., area.width() - 20., area.height() - 59.);
-                    if let Some(photo) = s.cache.get(&ctx, &t.path, e) {
+                    if !t.archive
+                        && let Some(photo) = s.cache.get(&ctx, &t.path, e)
+                    {
                         thumb(ui, img, photo);
                     } else {
                         file_icon(ui, img, e, true);
@@ -2359,7 +2614,11 @@ fn listing(
                             line(
                                 ui,
                                 rect(a, y, date - 10., rh),
-                                format::datetime_full(e.modified_ms),
+                                if t.archive {
+                                    String::new()
+                                } else {
+                                    format::datetime_full(e.modified_ms)
+                                },
                                 13.,
                                 SUB,
                                 false,
@@ -2372,6 +2631,9 @@ fn listing(
                         a += ty;
                     }
                     if size > 0. {
+                        if e.is_dir() && t.archive {
+                            continue;
+                        }
                         if e.is_dir() {
                             let path = t.path.join(e.name.as_ref());
                             let label = s
@@ -2406,7 +2668,9 @@ fn listing(
                         }
                     }
                 }
-                resp.on_hover_text(e.shown());
+                if !s.hover_preview || !media::supported(e) || t.archive {
+                    resp.on_hover_text(e.shown());
+                }
             }
         }
     });

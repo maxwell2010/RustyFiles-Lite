@@ -99,23 +99,59 @@ pub fn list(path: &Path) -> io::Result<Vec<Entry>> {
     Ok(result)
 }
 
-fn copy(src: &Path, dst: &Path) -> io::Result<()> {
-    let meta = check(src)?;
-    if meta.is_file() {
-        // TRUE = fail if the destination already exists, including a concurrent creation.
-        if unsafe { CopyFileW(wide(src).as_ptr(), wide(dst).as_ptr(), 1) } == 0 {
-            return Err(Error::last_os_error());
+// One producer walks the tree, two workers overlap file I/O. Bound the queue
+// even for very wide folders and stop scheduling after the first error.
+fn copy_batch(pairs: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+    use std::sync::{Mutex, mpsc};
+    let (tx, rx) = mpsc::sync_channel::<(PathBuf, PathBuf)>(32);
+    let rx = Mutex::new(rx);
+    let error = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                loop {
+                    let next = rx.lock().unwrap().recv();
+                    let Ok((src, dst)) = next else { break };
+                    if error.lock().unwrap().is_some() {
+                        continue;
+                    }
+                    let result = (|| {
+                        check(&src)?;
+                        check(dst.parent().unwrap())?;
+                        if unsafe { CopyFileW(wide(&src).as_ptr(), wide(&dst).as_ptr(), 1) } == 0 {
+                            return Err(Error::last_os_error());
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = result {
+                        error.lock().unwrap().get_or_insert(e);
+                    }
+                }
+            });
         }
-    } else {
-        fs::create_dir(dst)?;
-        for child in fs::read_dir(src)? {
-            let child = child?;
-            let name = child.file_name();
-            valid_name(name.to_str().ok_or_else(|| bad("Некорректное имя"))?)?;
-            copy(&child.path(), &dst.join(name))?;
+        let mut todo = pairs.to_vec();
+        while let Some((src, dst)) = todo.pop() {
+            if error.lock().unwrap().is_some() {
+                break;
+            }
+            if check(&src)?.is_dir() {
+                check(dst.parent().unwrap())?;
+                fs::create_dir(&dst)?;
+                for child in fs::read_dir(src)? {
+                    let child = child?;
+                    let name = child.file_name();
+                    valid_name(name.to_str().ok_or_else(|| bad("Некорректное имя"))?)?;
+                    todo.push((child.path(), dst.join(name)));
+                }
+            } else {
+                tx.send((src, dst))
+                    .map_err(|_| Error::other("Копирование остановлено"))?;
+            }
         }
-    }
-    Ok(())
+        drop(tx);
+        Ok::<_, Error>(())
+    })?;
+    error.into_inner().unwrap().map_or(Ok(()), Err)
 }
 
 fn ensure_separate(src: &Path, parent: &Path) -> io::Result<()> {
@@ -139,6 +175,7 @@ pub enum Action {
     Recycle,
 }
 
+#[derive(Clone, Debug)]
 pub struct Job {
     pub action: Action,
     pub source: PathBuf,
@@ -157,6 +194,9 @@ impl Job {
         }
         if self.names.is_empty() || (self.action == Action::Rename && self.names.len() != 1) {
             return Err(bad("Проверьте выделение"));
+        }
+        if self.action == Action::Copy && crate::archive::locate(&self.source).is_some() {
+            return crate::archive::extract(self);
         }
         // Check the whole selection before changing anything.
         let mut pairs = Vec::new();
@@ -192,13 +232,13 @@ impl Job {
         }
         if self.action == Action::Recycle {
             trash::delete_all(pairs.iter().map(|(src, _)| src)).map_err(Error::other)?;
+        } else if self.action == Action::Copy {
+            copy_batch(&pairs)?;
         } else {
             for (src, dst) in &pairs {
                 check(src)?;
                 check(dst.parent().unwrap())?;
-                if self.action == Action::Copy {
-                    copy(src, dst)?;
-                } else if unsafe { MoveFileExW(wide(src).as_ptr(), wide(dst).as_ptr(), 0) } == 0 {
+                if unsafe { MoveFileExW(wide(src).as_ptr(), wide(dst).as_ptr(), 0) } == 0 {
                     return Err(Error::last_os_error());
                 }
             }
@@ -272,4 +312,31 @@ pub fn recycle_folder() {
             SW_SHOWNORMAL,
         );
     }
+}
+
+pub fn drop_job(paths: &[PathBuf], target: PathBuf) -> io::Result<Job> {
+    let source = paths
+        .first()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| bad("Нужны локальные файлы"))?
+        .to_owned();
+    let mut names = vec![];
+    for path in paths {
+        if path.parent() != Some(&source) {
+            return Err(bad("Перетаскивайте объекты из одной папки"));
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| bad("Неверное имя"))?;
+        valid_name(name)?;
+        names.push(name.to_owned());
+    }
+    Ok(Job {
+        action: Action::Copy,
+        source,
+        target,
+        names,
+        input: String::new(),
+    })
 }

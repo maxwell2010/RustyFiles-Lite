@@ -1,6 +1,9 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
+mod archive;
 mod files;
+mod history;
 mod media;
+mod menu_theme;
 mod model;
 mod native_menu;
 #[cfg(test)]
@@ -32,7 +35,9 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             style(&cc.egui_ctx);
             rf_core::format::set_units(rf_core::format::units_for("ru"));
-            let mut args = std::env::args_os().skip(1).map(PathBuf::from);
+            let mut args = std::env::args_os().skip(1).peekable();
+            let preload = args.next_if(|arg| arg == "--no-preload").is_none() && windows_menu;
+            let mut args = args.map(PathBuf::from);
             let home = std::env::var_os("USERPROFILE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(r"C:\"));
@@ -47,7 +52,8 @@ fn main() -> eframe::Result {
             };
             let mut desk = Desk::new(&cc.egui_ctx, left, right);
             desk.shell.split = split;
-            desk.shell.loader = native_menu::Loader::start();
+            desk.shell.preload = preload;
+            desk.shell.loader = native_menu::Loader::start(preload);
             desk.shell.native_available = windows_menu;
             desk.shell.windows_menu = windows_menu;
             Ok(Box::new(desk))
@@ -95,7 +101,9 @@ struct Desk {
     stats: Option<(ComparisonKey, Comparison)>,
     pending: Option<Job>,
     first: bool,
-    working: Option<Receiver<Result<usize, String>>>,
+    working: Option<Receiver<Result<history::Completed, String>>>,
+    history: history::History,
+    replay: Option<bool>,
     status: String,
     failed: bool,
 }
@@ -125,13 +133,19 @@ impl Desk {
             pending: None,
             first: false,
             working: None,
+            history: Default::default(),
+            replay: None,
             status: String::new(),
             failed: false,
         }
     }
     fn enabled(&self, a: Action) -> bool {
         let t = self.panes[self.active].current();
-        if !t.ready() || self.working.is_some() || self.pending.is_some() {
+        if (t.archive && a != Action::Copy)
+            || !t.ready()
+            || self.working.is_some()
+            || self.pending.is_some()
+        {
             return false;
         }
         match a {
@@ -231,7 +245,7 @@ impl Desk {
             let job = self.pending.take().unwrap();
             self.failed = false;
             self.status = format!("{}…", label(job.action));
-            self.working = Some(model::run(ctx, move || job.run()));
+            self.working = Some(model::run(ctx, move || history::execute(job)));
         }
     }
     fn refresh(&mut self, ctx: &Context) {
@@ -260,13 +274,43 @@ impl Desk {
             };
             if let Some(r) = result {
                 self.failed = r.is_err();
+                if self.failed {
+                    self.history.redo.clear();
+                }
                 self.status = match r {
-                    Ok(n) => format!("Готово. Обработано объектов  {n}"),
+                    Ok(history::Completed(n, step)) => {
+                        if self.replay.is_none() {
+                            self.history.redo.clear();
+                        }
+                        if let Some(step) = step {
+                            let stack = if self.replay == Some(false) {
+                                &mut self.history.redo
+                            } else {
+                                &mut self.history.undo
+                            };
+                            if stack.len() >= 16 {
+                                stack.remove(0);
+                            }
+                            stack.push(step);
+                            format!(
+                                "{}. Объектов  {n}",
+                                match self.replay {
+                                    Some(true) => "Повторено",
+                                    Some(false) => "Отменено",
+                                    None => "Готово",
+                                }
+                            )
+                        } else {
+                            self.history = Default::default();
+                            format!("Готово ({n}). Отмена недоступна")
+                        }
+                    }
                     Err(e) => {
                         format!("{e}. Проверьте обе папки, часть изменений могла сохраниться.")
                     }
                 };
                 self.working = None;
+                self.replay = None;
                 if !self.failed {
                     self.shell.clipboard = None;
                 }
@@ -304,7 +348,11 @@ impl Desk {
         }
     }
     fn keys(&mut self, ctx: &Context) -> Option<&'static str> {
-        if self.pending.is_some() || self.working.is_some() {
+        if self.pending.is_some()
+            || self.working.is_some()
+            || self.shell.waiting.is_some()
+            || self.shell.running.is_some()
+        {
             return None;
         }
         let ctrl = |k| ctx.input(|i| i.modifiers.command && i.key_pressed(k));
@@ -315,6 +363,33 @@ impl Desk {
             return Some("filter");
         }
         if ctx.wants_keyboard_input() {
+            return None;
+        }
+        if ctrl(Key::Z) || ctrl(Key::Y) {
+            let redo = ctrl(Key::Y);
+            let stack = if redo {
+                &mut self.history.redo
+            } else {
+                &mut self.history.undo
+            };
+            if let Some(step) = stack.pop() {
+                self.replay = Some(redo);
+                self.status = if redo {
+                    "Повтор…"
+                } else {
+                    "Отмена…"
+                }
+                .into();
+                self.working = Some(model::run(ctx, move || step.perform()));
+            } else {
+                self.failed = false;
+                self.status = if redo {
+                    "Нет действий для повтора"
+                } else {
+                    "Нет действий для отмены"
+                }
+                .into();
+            }
             return None;
         }
         let key = |k| ctx.input(|i| i.key_pressed(k));
@@ -368,8 +443,38 @@ impl Desk {
     }
 }
 impl eframe::App for Desk {
+    fn raw_input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
+        // OLE consumes the release when the pointer leaves our window.
+        if std::mem::take(&mut self.shell.end_drag) && ctx.input(|i| i.pointer.primary_down()) {
+            input.events.insert(
+                0,
+                Event::PointerButton {
+                    pos: ctx.pointer_latest_pos().unwrap_or_default(),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: input.modifiers,
+                },
+            );
+        }
+    }
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        self.shell.drop_point = ctx
+            .input(|i| !i.raw.dropped_files.is_empty() || !i.raw.hovered_files.is_empty())
+            .then(|| native_menu::pointer(frame, ctx.pixels_per_point()))
+            .flatten();
         self.draw(ctx);
+        if let Some((dir, names)) = self.shell.drag.take()
+            && self.pending.is_none()
+            && self.working.is_none()
+        {
+            self.shell.prepared = None;
+            self.shell.end_drag = true;
+            if let Err(e) = native_menu::drag(frame, &dir, &names) {
+                self.status = format!("Ошибка перетаскивания ({e})");
+                self.failed = true;
+            }
+            ctx.request_repaint();
+        }
         let completed = self
             .shell
             .running
@@ -383,31 +488,55 @@ impl eframe::App for Desk {
             });
         if let Some(result) = completed {
             let (_, dir, names) = self.shell.running.take().unwrap();
+            let position = self.shell.popup_position.take();
             let t = self.panes[self.active].current();
             if matches!(
                 result,
-                Ok(native_menu::Action::Recycle | native_menu::Action::Rename)
+                Ok(native_menu::Action::Recycle
+                    | native_menu::Action::Rename
+                    | native_menu::Action::Tab
+                    | native_menu::Action::Lite
+                    | native_menu::Action::PasteLite)
             ) && (dir != t.path || names != t.names())
             {
                 self.status = "Выделение изменилось. Повторите команду.".into();
                 self.failed = true;
             } else {
-                self.menu_result(ctx, None, result);
+                self.menu_result(ctx, position, result);
             }
         }
+        let now = ctx.input(|i| i.time);
         if let Some((pos, extended)) = self.shell.native_request.take() {
             let pane = &self.panes[self.active];
             let t = pane.current();
-            let names = t.names();
-            let path = t.path.clone();
-            if !extended {
+            if !extended && self.shell.native_dark {
+                let target = native_menu::Target::selected(t);
+                let session =
+                    native_menu::Preparation::open(&mut self.shell.prepared, &target, now).or_else(
+                        || {
+                            self.shell
+                                .loader
+                                .as_ref()?
+                                .begin(ctx, frame, t.path.clone(), t.names())
+                        },
+                    );
+                if let Some(session) = session {
+                    self.shell.waiting = Some((pos, target, session));
+                    self.status = "Подготовка меню Windows…   Esc для отмены".into();
+                } else {
+                    self.shell.menu = Some(pos);
+                }
+            } else if !extended {
                 self.shell.session = self
                     .shell
                     .loader
                     .as_ref()
-                    .and_then(|loader| loader.begin(ctx, frame, path, names));
+                    .and_then(|loader| loader.begin(ctx, frame, t.path.clone(), t.names()));
                 self.shell.menu = Some(pos);
             } else {
+                self.shell.prepared = None;
+                let path = t.path.clone();
+                let names = t.names();
                 let result = native_menu::show(
                     frame,
                     &path,
@@ -419,6 +548,69 @@ impl eframe::App for Desk {
                 self.menu_result(ctx, Some(pos), result);
             }
             ctx.request_repaint();
+        } else {
+            let shell = &mut self.shell;
+            let candidate = if shell.waiting.is_none()
+                && shell.menu.is_none()
+                && self.pending.is_none()
+                && self.working.is_none()
+                && !shell.show_tags
+                && !shell.settings
+                && shell.running.is_none()
+            {
+                shell.hover_target.take()
+            } else {
+                None
+            };
+            let immediate =
+                ctx.input(|i| i.pointer.secondary_down() || i.pointer.primary_clicked());
+            native_menu::Preparation::update(
+                &mut shell.prepared,
+                candidate,
+                ctx,
+                now,
+                immediate,
+                |target| {
+                    shell.loader.as_ref()?.begin(
+                        ctx,
+                        frame,
+                        target.dir.clone(),
+                        target.names.clone(),
+                    )
+                },
+            );
+        }
+        if let Some((pos, target, mut session)) = self.shell.waiting.take() {
+            let pane = &self.panes[self.active];
+            let t = pane.current();
+            session.poll();
+            if ctx.input(|i| i.key_pressed(Key::Escape) || !i.focused || i.pointer.any_pressed())
+                || self.pending.is_some()
+                || self.shell.settings
+                || native_menu::Target::selected(t) != target
+            {
+                self.status.clear();
+            } else if session.loading {
+                self.shell.waiting = Some((pos, target, session));
+            } else {
+                self.status.clear();
+                if session.page.is_some() {
+                    self.shell.popup_position = Some(pos);
+                    self.shell.running = Some((
+                        session.popup(
+                            frame,
+                            pos * ctx.pixels_per_point(),
+                            pane.tabs.len() < 8,
+                            self.shell.clipboard.is_some(),
+                        ),
+                        t.path.clone(),
+                        t.names(),
+                    ));
+                } else {
+                    self.shell.menu = Some(pos);
+                }
+                ctx.request_repaint();
+            }
         }
     }
 }

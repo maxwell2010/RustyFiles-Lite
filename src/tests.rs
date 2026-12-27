@@ -426,3 +426,209 @@ fn right_click_selection_and_menu_commands() {
     assert_eq!(desk.pending.as_ref().unwrap().action, Action::New);
     assert_eq!(desk.pending.as_ref().unwrap().source, t.0.join("B"));
 }
+
+#[test]
+fn history_rename_move_and_changed_destination() {
+    let t = Example::new();
+    let src = t.0.join("A/one.txt");
+    fs::write(&src, b"1").unwrap();
+    let step = crate::history::execute(t.job(Action::Rename, &["one.txt"], "two.txt"))
+        .unwrap()
+        .1
+        .unwrap();
+    let redo = step.perform().unwrap().1.unwrap();
+    assert!(src.exists());
+    redo.perform().unwrap();
+    let step = crate::history::execute(t.job(Action::Move, &["two.txt"], ""))
+        .unwrap()
+        .1
+        .unwrap();
+    let redo = step.perform().unwrap().1.unwrap();
+    assert!(t.0.join("A/two.txt").exists());
+    redo.perform().unwrap();
+    let step = crate::history::execute(t.job(Action::New, &[], "folder"))
+        .unwrap()
+        .1
+        .unwrap();
+    fs::write(t.0.join("A/folder/new.txt"), "important").unwrap();
+    assert!(step.perform().is_err());
+    assert!(t.0.join("A/folder/new.txt").exists());
+}
+#[test]
+#[ignore = "uses the Windows recycle bin for a disposable copy"]
+fn history_copy_recycle_restore() {
+    let t = Example::new();
+    let name = format!("rf-test-{}.txt", std::process::id());
+    fs::write(t.0.join("A").join(&name), b"data").unwrap();
+    let undo = crate::history::execute(t.job(Action::Copy, &[&name], ""))
+        .unwrap()
+        .1
+        .unwrap();
+    let redo = undo.perform().unwrap().1.unwrap();
+    assert!(!t.0.join("B").join(&name).exists());
+    redo.perform().unwrap();
+    assert_eq!(fs::read(t.0.join("B").join(&name)).unwrap(), b"data");
+}
+fn make_zip(path: &std::path::Path, names: &[&str]) {
+    use std::io::Write;
+    let mut z = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    for name in names {
+        z.start_file(
+            *name,
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated),
+        )
+        .unwrap();
+        z.write_all(b"hello").unwrap();
+    }
+    z.finish().unwrap();
+}
+#[test]
+fn zip_browse_extract_and_refuse_conflicts() {
+    let t = Example::new();
+    let src = t.0.join("A/sample.zip");
+    make_zip(&src, &["docs/one.txt", "docs/sub/two.txt", "other.txt"]);
+    let root = crate::archive::list(&src).unwrap();
+    assert_eq!(root.len(), 2);
+    assert!(root[0].is_dir());
+    assert_eq!(crate::archive::list(&src.join("docs")).unwrap().len(), 2);
+    let mut job = t.job(Action::Copy, &["docs"], "");
+    job.source = src;
+    job.run().unwrap();
+    assert_eq!(fs::read(t.0.join("B/docs/sub/two.txt")).unwrap(), b"hello");
+    assert!(!t.0.join("B/other.txt").exists());
+    assert!(job.run().is_err());
+}
+#[test]
+fn zip_blocks_unsafe_names() {
+    let t = Example::new();
+    let src = t.0.join("A/bad.zip");
+    for name in [
+        "../escape",
+        "docs/./oops",
+        "docs/aux.txt",
+        "docs/evil:ads",
+        "/absolute",
+    ] {
+        make_zip(&src, &[name]);
+        assert!(crate::archive::list(&src).is_err(), "{name}");
+    }
+}
+#[test]
+fn drag_group_copy_without_overwrite() {
+    let t = Example::new();
+    let paths: Vec<_> = (0..128).map(|i| t.0.join(format!("A/f{i}.txt"))).collect();
+    for p in &paths {
+        fs::write(p, b"copy").unwrap();
+    }
+    let job = drop_job(&paths, t.0.join("B")).unwrap();
+    assert_eq!(job.run().unwrap(), 128);
+    assert!(job.run().is_err());
+    for p in &paths {
+        assert_eq!(
+            fs::read(t.0.join("B").join(p.file_name().unwrap())).unwrap(),
+            b"copy"
+        );
+    }
+}
+#[test]
+fn large_directory_filter_during_sort() {
+    let t = Example::new();
+    let ctx = eframe::egui::Context::default();
+    let mut tab = crate::model::Tab::new(&ctx, t.0.join("A"));
+    let wait = |tab: &mut crate::model::Tab| {
+        for _ in 0..2000 {
+            tab.poll();
+            if tab.ready() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("timeout");
+    };
+    wait(&mut tab);
+    tab.all = std::sync::Arc::new(
+        (0..50_000)
+            .rev()
+            .map(|n| rf_core::Entry::new(&format!("f{n}"), rf_core::EntryKind::File, 0, 0, 0, 0))
+            .collect(),
+    );
+    tab.rebuild();
+    assert!(tab.loading());
+    tab.filter.query = "f49999".into();
+    tab.rebuild();
+    wait(&mut tab);
+    assert_eq!(tab.rows.len(), 1);
+    assert_eq!(tab.all[tab.rows[0]].name.as_ref(), "f49999");
+}
+#[test]
+#[ignore = "set RF_VIDEO to a local test video"]
+fn windows_video_preview() {
+    let path = PathBuf::from(std::env::var_os("RF_VIDEO").unwrap());
+    let (frame, info) = crate::media::decode(&path).unwrap();
+    println!("{info} {:?}", frame.size);
+    assert!(frame.size[0] > 0 && frame.size[1] > 0);
+}
+
+#[test]
+fn zip_preview_without_temp_files() {
+    let t = Example::new();
+    let archive = t.0.join("A/test.zip");
+    make_zip(&archive, &["hello.txt", "app.exe"]);
+    let ctx = eframe::egui::Context::default();
+    let crate::archive::Preview::Text(value) =
+        crate::archive::preview(&archive.join("hello.txt"), &ctx).unwrap()
+    else {
+        panic!("expected text")
+    };
+    assert_eq!(value, "hello");
+    assert!(crate::archive::preview(&archive.join("app.exe"), &ctx).is_err());
+}
+#[test]
+fn undo_never_replaces_recreated_source() {
+    let t = Example::new();
+    let src = t.0.join("A/test.txt");
+    fs::write(&src, "before").unwrap();
+    let undo = crate::history::execute(t.job(Action::Move, &["test.txt"], ""))
+        .unwrap()
+        .1
+        .unwrap();
+    fs::write(&src, "after").unwrap();
+    assert!(undo.perform().is_err());
+    assert_eq!(fs::read_to_string(src).unwrap(), "after");
+    assert_eq!(
+        fs::read_to_string(t.0.join("B/test.txt")).unwrap(),
+        "before"
+    );
+}
+#[test]
+fn drag_into_pane_requests_confirmation() {
+    use eframe::egui::*;
+    let t = Example::new();
+    let src = t.0.join("A/test.txt");
+    fs::write(&src, "drop").unwrap();
+    let ctx = Context::default();
+    crate::view::style(&ctx);
+    let mut desk = crate::Desk::new(&ctx, t.0.join("B"), t.0.join("A"));
+    for _ in 0..100 {
+        desk.poll(&ctx);
+        if desk.panes[0].current().ready() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1264., 795.))),
+        dropped_files: vec![DroppedFile {
+            path: Some(src),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    desk.shell.drop_point = Some(pos2(350., 245.));
+    let _ = ctx.run(input, |ctx| desk.draw(ctx));
+    let job = desk.pending.unwrap();
+    assert_eq!(job.target, t.0.join("B"));
+    assert_eq!(job.names, ["test.txt"]);
+    assert!(!t.0.join("B/test.txt").exists());
+}
