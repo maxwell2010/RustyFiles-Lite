@@ -179,3 +179,155 @@ fn panes_navigation_and_modal() {
     assert_eq!(desk.panes[0].tabs.len(), 1);
     assert_eq!(desk.panes[0].current().selected.len(), 2);
 }
+
+#[test]
+fn local_thumbnail_formats_and_limits() {
+    use crate::media;
+    let t = Example::new();
+    for ext in ["jpg", "png", "webp"] {
+        let path = t.0.join(format!("A/sample.{ext}"));
+        image::RgbImage::new(640, 320).save(&path).unwrap();
+        let (thumb, info) = media::decode(&path).unwrap();
+        assert_eq!(thumb.size, [420, 210]);
+        assert!(info.contains("640 × 320"));
+    }
+    let file = t.0.join("A/invalid.png");
+    fs::write(&file, b"broken").unwrap();
+    assert!(media::decode(&file).is_err());
+    image::RgbImage::new(8193, 1).save(&file).unwrap();
+    assert!(media::decode(&file).is_err());
+    fs::File::create(&file)
+        .unwrap()
+        .set_len(24 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(media::decode(&file).is_err());
+}
+#[test]
+fn file_hash_and_recursive_size() {
+    let t = Example::new();
+    let file = t.0.join("A/file.txt");
+    fs::write(&file, b"abc").unwrap();
+    assert_eq!(
+        crate::media::hash(&file).unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        crate::media::folder_size(&t.0).unwrap(),
+        rf_core::format::size(3)
+    );
+    assert!(crate::media::hash(&t.0).is_err());
+}
+#[test]
+fn speed_test_records_four_local_operations() {
+    let times = crate::media::benchmark().unwrap();
+    assert!(times.iter().all(|n| n.is_finite() && *n > 0.));
+}
+#[test]
+fn gallery_filter_and_internal_copy() {
+    use eframe::egui::*;
+    let t = Example::new();
+    for name in ["apple.png", "pear.png"] {
+        image::RgbImage::new(16, 16)
+            .save(t.0.join("A").join(name))
+            .unwrap();
+    }
+    let ctx = Context::default();
+    crate::view::style(&ctx);
+    let mut desk = crate::Desk::new(&ctx, t.0.join("A"), t.0.join("B"));
+    let frame = |desk: &mut crate::Desk, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 490.))),
+            events,
+            modifiers: Modifiers::COMMAND,
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| desk.draw(ctx));
+        assert!(!output.shapes.is_empty());
+    };
+    for _ in 0..150 {
+        frame(&mut desk, vec![]);
+        if desk.panes.iter().all(|p| p.current().ready()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(desk.shell.gallery && desk.shell.details);
+    desk.shell.tags.insert(t.0.join("A/pear.png"), 1);
+    desk.shell.tag = Some(1);
+    frame(
+        &mut desk,
+        vec![Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }],
+    );
+    assert_eq!(desk.panes[0].current().names(), ["pear.png"]);
+    frame(&mut desk, vec![Event::Copy]);
+    desk.active = 1;
+    frame(&mut desk, vec![]);
+    assert!(!desk.shell.gallery && !desk.shell.details);
+    frame(&mut desk, vec![Event::Paste(String::new())]);
+    let job = desk.pending.take().unwrap();
+    assert_eq!(job.target, t.0.join("B"));
+    assert_eq!(job.names, ["pear.png"]);
+    assert!(!job.target.join("pear.png").exists());
+    job.run().unwrap();
+    assert!(t.0.join("B/pear.png").exists());
+    assert!(!t.0.join("B/apple.png").exists());
+}
+
+#[test]
+fn desktop_pointer_navigation() {
+    use eframe::egui::*;
+    let t = Example::new();
+    fs::write(t.0.join("A/readme.txt"), b"sample").unwrap();
+    let ctx = Context::default();
+    crate::view::style(&ctx);
+    let mut desk = crate::Desk::new(&ctx, t.0.join("A"), t.0.join("B"));
+    let frame = |desk: &mut crate::Desk, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1264., 520.))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| desk.draw(ctx));
+    };
+    for _ in 0..150 {
+        frame(&mut desk, vec![]);
+        if desk.panes[0].current().ready() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click = |desk: &mut crate::Desk, x, y| {
+        let pos = pos2(x, y);
+        frame(desk, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                desk,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        frame(desk, vec![]);
+    };
+    click(&mut desk, 300., 180.);
+    assert_eq!(desk.panes[0].current().names(), ["readme.txt"]);
+    click(&mut desk, 1231., 108.);
+    assert!(desk.shell.details);
+    click(&mut desk, 1195., 108.);
+    assert!(desk.shell.gallery);
+    click(&mut desk, 53., 488.);
+    assert!(desk.shell.settings);
+    click(&mut desk, 1220., 62.);
+    assert!(!desk.shell.settings);
+    click(&mut desk, 285., 22.);
+    assert_eq!(desk.panes[0].tabs.len(), 2);
+}

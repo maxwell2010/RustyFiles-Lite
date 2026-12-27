@@ -261,3 +261,15 @@ pub fn open_document(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+pub fn recycle_folder() {
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            windows_sys::w!("open"),
+            windows_sys::w!("shell:RecycleBinFolder"),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}

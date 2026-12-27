@@ -4,12 +4,15 @@ resolver = "3"
 
 [package]
 name = "rustyfiles-lite"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+sha2 = "0.10"
+tempfile = "3"
 rf-core = { path = "rf-core" }
 eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow"] }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Win32_System_Registry"] }

@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod files;
+mod media;
 mod model;
 #[cfg(test)]
 mod tests;
@@ -16,7 +17,8 @@ use view::*;
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([1220., 750.])
+            .with_inner_size([1264., 795.])
+            .with_decorations(false)
             .with_min_inner_size([900., 490.])
             .with_icon(icon()),
         ..Default::default()
@@ -32,13 +34,17 @@ fn main() -> eframe::Result {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(r"C:\"));
             let left = args.next().unwrap_or(home);
-            let right = args.next().unwrap_or_else(|| left.join("Downloads"));
+            let other = args.next();
+            let split = other.is_some();
+            let right = other.unwrap_or_else(|| left.join("Downloads"));
             let right = if files::check(&right).is_ok_and(|m| m.is_dir()) {
                 right
             } else {
                 left.clone()
             };
-            Ok(Box::new(Desk::new(&cc.egui_ctx, left, right)))
+            let mut desk = Desk::new(&cc.egui_ctx, left, right);
+            desk.shell.split = split;
+            Ok(Box::new(desk))
         }),
     )
 }
@@ -52,14 +58,14 @@ fn icon() -> IconData {
             let middle = (29..34).contains(&x) && y >= 26;
             rgba.extend_from_slice(if (tab || folder) && !middle {
                 if y < 26 {
-                    &[119, 218, 216, 255]
+                    &[226, 179, 246, 255]
                 } else {
                     &[249, 252, 255, 255]
                 }
             } else if !(7..57).contains(&x) && !(7..57).contains(&y) {
                 &[0, 0, 0, 0]
             } else {
-                &[28, 92, 190, 255]
+                &[86, 54, 100, 255]
             });
         }
     }
@@ -73,6 +79,8 @@ fn icon() -> IconData {
 type ComparisonKey = [(usize, u64, PathBuf); 2];
 
 struct Desk {
+    shell: Shell,
+    want_path: bool,
     panes: [Pane; 2],
     active: usize,
     drives: Vec<PathBuf>,
@@ -98,10 +106,21 @@ fn label(a: Action) -> &'static str {
 
 impl Desk {
     fn new(ctx: &Context, left: PathBuf, right: PathBuf) -> Self {
-        Self{
-            panes:[Pane::new(ctx,left),Pane::new(ctx,right)],active:0,drives:files::drives(),
-            hidden:false,compare:false,stats:None,pending:None,first:false,working:None,
-            status:"Двойной щелчок открывает папку или документ. Ctrl и Shift выделяют несколько объектов.".into(),failed:false,
+        let drives = files::drives();
+        Self {
+            shell: Shell::new(&drives),
+            want_path: false,
+            panes: [Pane::new(ctx, left), Pane::new(ctx, right)],
+            active: 0,
+            drives,
+            hidden: false,
+            compare: false,
+            stats: None,
+            pending: None,
+            first: false,
+            working: None,
+            status: String::new(),
+            failed: false,
         }
     }
     fn enabled(&self, a: Action) -> bool {
@@ -211,6 +230,10 @@ impl Desk {
     }
     fn refresh(&mut self, ctx: &Context) {
         self.drives = files::drives();
+        self.shell.measure(&self.drives);
+        self.shell.values.clear();
+        self.shell.calc = None;
+        self.shell.cache = Default::default();
         for p in &mut self.panes {
             for t in &mut p.tabs {
                 t.refresh(ctx);
@@ -238,6 +261,9 @@ impl Desk {
                     }
                 };
                 self.working = None;
+                if !self.failed {
+                    self.shell.clipboard = None;
+                }
                 self.refresh(ctx);
             }
         }
@@ -295,7 +321,16 @@ impl Desk {
         }
         if ctrl(Key::A) {
             let t = p.tab();
-            t.selected.extend(t.rows.iter().copied());
+            t.selected = t
+                .rows
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    self.shell.tag.is_none_or(|tag| {
+                        self.shell.tags.get(&t.path.join(t.all[i].name.as_ref())) == Some(&tag)
+                    })
+                })
+                .collect();
         }
         if key(Key::Backspace) {
             p.tab().travel(ctx, true);
@@ -313,6 +348,10 @@ impl Desk {
             (Key::Delete, Action::Recycle),
         ] {
             if key(k) {
+                if a == Action::Move && !self.shell.split {
+                    self.keep(a);
+                    continue;
+                }
                 self.ask(a);
             }
         }
@@ -320,127 +359,6 @@ impl Desk {
             self.ask(Action::New);
         }
         None
-    }
-    fn draw(&mut self, ctx: &Context) {
-        self.poll(ctx);
-        let focus = self.keys(ctx);
-        TopBottomPanel::top("top").frame(Frame::new().fill(WHITE).inner_margin(Margin::symmetric(16,10))).show(ctx,|ui|{
-            ui.horizontal(|ui|{
-                let (r,_)=ui.allocate_exact_size(vec2(32.,32.),Sense::hover());
-                ui.painter().rect_filled(r,8.,BLUE);
-                ui.painter().rect_filled(r.shrink2(vec2(6.,8.)),2.,WHITE);
-                ui.painter().rect_filled(Rect::from_center_size(r.center(),vec2(3.,16.)),0.,BLUE);
-                ui.label(RichText::new("RustyFiles").strong().size(21.));
-                ui.label(RichText::new("Lite").size(21.).color(BLUE));
-                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                    if ui.button("Обновить    F5").clicked(){self.refresh(ctx);}
-                    ui.toggle_value(&mut self.compare,"Сравнить").on_hover_text("Сравнить видимые имена, размеры и даты в двух панелях. Без проверки содержимого и вложенных папок.");
-                    ui.checkbox(&mut self.hidden,"Скрытые");
-                });
-            });
-        });
-        TopBottomPanel::bottom("tools")
-            .frame(
-                Frame::new()
-                    .fill(WHITE)
-                    .inner_margin(Margin::symmetric(14, 9)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if self.working.is_some() || self.pending.is_some() {
-                        ui.disable();
-                    }
-                    for a in [
-                        Action::New,
-                        Action::Rename,
-                        Action::Copy,
-                        Action::Move,
-                        Action::Recycle,
-                    ] {
-                        let arrow = if self.active == 0 { "→" } else { "←" };
-                        let key = match a {
-                            Action::New => "F7",
-                            Action::Rename => "F2",
-                            Action::Copy | Action::Move => arrow,
-                            Action::Recycle => "Del",
-                        };
-                        let color = match a {
-                            Action::Copy => WHITE,
-                            Action::Recycle => RED,
-                            _ => INK,
-                        };
-                        let fill = if a == Action::Copy { BLUE } else { BG };
-                        let b = Button::new(
-                            RichText::new(format!("{}   {key}", label(a))).color(color),
-                        )
-                        .fill(fill);
-                        if ui.add_enabled(self.enabled(a), b).clicked() {
-                            self.ask(a);
-                        }
-                    }
-                    if ui.button("Копировать путь").clicked() {
-                        let t = self.panes[self.active].current();
-                        let paths = if t.selected.is_empty() {
-                            t.path.display().to_string()
-                        } else {
-                            t.names()
-                                .iter()
-                                .map(|n| t.path.join(n).display().to_string())
-                                .collect::<Vec<_>>()
-                                .join("\r\n")
-                        };
-                        ctx.copy_text(paths);
-                        self.status = "Путь скопирован".into();
-                        self.failed = false;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if self.working.is_some() {
-                        ui.spinner();
-                    }
-                    ui.label(
-                        RichText::new(&self.status)
-                            .color(if self.failed { RED } else { MUTED })
-                            .size(13.),
-                    );
-                });
-            });
-        CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(12))
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.x = 12.;
-                ui.columns(2, |cols| {
-                    for (i, col) in cols.iter_mut().enumerate() {
-                        let marks = self
-                            .stats
-                            .as_ref()
-                            .map(|(_, m)| if i == 0 { &m.left } else { &m.right });
-                        let active = self.active == i;
-                        let event = view::pane(
-                            col,
-                            &mut self.panes[i],
-                            active,
-                            &self.drives,
-                            marks,
-                            if active { focus } else { None },
-                        );
-                        if event.activate {
-                            self.active = i;
-                        }
-                        if let Some(path) = event.document {
-                            self.failed = false;
-                            self.status = match files::open_document(&path) {
-                                Ok(()) => "Открыто в приложении Windows".into(),
-                                Err(e) => {
-                                    self.failed = true;
-                                    e.to_string()
-                                }
-                            };
-                        }
-                    }
-                });
-            });
-        self.dialog(ctx);
     }
 }
 impl eframe::App for Desk {

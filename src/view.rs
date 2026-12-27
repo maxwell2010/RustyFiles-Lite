@@ -1,461 +1,1794 @@
-use crate::model::{Pane, Tab};
+use crate::{
+    Desk,
+    files::{self, Action, Job},
+    media::{self, Cache},
+    model::{self, Tab},
+};
 use eframe::egui::*;
 use rf_core::{
-    SortDir, SortKey, format,
+    Entry, SortDir, SortKey, format,
     panecompare::{Mark, Marks},
 };
-use std::path::PathBuf;
+use std::os::windows::ffi::OsStrExt;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::mpsc::Receiver,
+};
+use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
-pub const INK: Color32 = Color32::from_rgb(27, 42, 63);
-pub const BLUE: Color32 = Color32::from_rgb(28, 92, 190);
-pub const PALE: Color32 = Color32::from_rgb(226, 239, 255);
-pub const MUTED: Color32 = Color32::from_rgb(85, 104, 126);
-pub const LINE: Color32 = Color32::from_rgb(218, 226, 236);
-pub const BG: Color32 = Color32::from_rgb(241, 245, 250);
-pub const RED: Color32 = Color32::from_rgb(166, 49, 60);
-pub const GREEN: Color32 = Color32::from_rgb(0, 116, 91);
-pub const WHITE: Color32 = Color32::WHITE;
+const fn rgb(n: u32) -> Color32 {
+    Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
+}
+const BG: Color32 = rgb(0x101012);
+const SURFACE: Color32 = rgb(0x151517);
+const LINE: Color32 = rgb(0x2a292e);
+const HOVER: Color32 = rgb(0x222225);
+const SEL: Color32 = rgb(0x2b292e);
+const TEXT: Color32 = rgb(0xf1eff2);
+const SUB: Color32 = rgb(0xc3c1c6);
+const MUTED: Color32 = rgb(0x99969f);
+const LILAC: Color32 = rgb(0xe4acf0);
+pub const BLUE: Color32 = LILAC;
+pub const RED: Color32 = rgb(0xff9689);
+pub const WHITE: Color32 = rgb(0x101012);
+const TAGS: [(&str, Color32); 7] = [
+    ("Красный", rgb(0xfa635a)),
+    ("Оранжевый", rgb(0xf69748)),
+    ("Жёлтый", rgb(0xfad949)),
+    ("Зелёный", rgb(0x49cf76)),
+    ("Синий", rgb(0x54a6f5)),
+    ("Фиолетовый", rgb(0xb580ed)),
+    ("Серый", MUTED),
+];
 
 pub fn style(ctx: &Context) {
     let mut s = Style {
-        visuals: Visuals::light(),
+        visuals: Visuals::dark(),
         ..Default::default()
     };
     s.spacing.interact_size.y = 30.;
-    s.spacing.item_spacing = vec2(6., 6.);
-    s.spacing.button_padding = vec2(9., 5.);
-    s.visuals.override_text_color = Some(INK);
-    s.visuals.widgets.inactive.weak_bg_fill = BG;
-    s.visuals.widgets.inactive.bg_stroke = Stroke::new(1_f32, LINE);
-    s.visuals.widgets.hovered.weak_bg_fill = PALE;
-    s.visuals.selection.bg_fill = PALE;
-    s.visuals.selection.stroke = Stroke::new(1_f32, BLUE);
-    s.visuals.extreme_bg_color = WHITE;
-    s.visuals.window_fill = WHITE;
+    s.spacing.button_padding = vec2(10., 6.);
+    s.spacing.item_spacing = vec2(7., 7.);
+    s.visuals.window_fill = rgb(0x1e1e22);
     s.visuals.panel_fill = BG;
+    s.visuals.extreme_bg_color = BG;
+    s.visuals.selection.bg_fill = rgb(0x714677);
+    s.visuals.selection.stroke = Stroke::new(1_f32, LILAC);
     s.text_styles
-        .insert(TextStyle::Body, FontId::proportional(14.5));
+        .insert(TextStyle::Body, FontId::proportional(14.));
     s.text_styles
         .insert(TextStyle::Button, FontId::proportional(14.));
-    ctx.set_theme(ThemePreference::Light);
-    ctx.set_style_of(Theme::Light, s);
-    // Load Windows UI fonts locally. The package redistributes only egui's built-in fonts.
+    ctx.set_theme(ThemePreference::Dark);
+    ctx.set_style_of(Theme::Dark, s);
+    let mut fonts = FontDefinitions::default();
     if let Some(dir) = std::env::var_os("WINDIR") {
-        let fonts_dir = PathBuf::from(dir).join("Fonts");
-        let mut fonts = FontDefinitions::default();
-        for name in ["seguisym.ttf", "segoeui.ttf"] {
-            if let Ok(bytes) = std::fs::read(fonts_dir.join(name)) {
-                fonts
-                    .font_data
-                    .insert(name.into(), FontData::from_owned(bytes).into());
-                fonts
-                    .families
-                    .get_mut(&FontFamily::Proportional)
-                    .unwrap()
-                    .insert(0, name.into());
+        let base = PathBuf::from(dir).join("Fonts");
+        for (face, file) in [
+            ("icons", "SegoeIcons.ttf"),
+            ("body", "segoeui.ttf"),
+            ("strong", "seguisb.ttf"),
+        ] {
+            let Ok(bytes) =
+                std::fs::read(base.join(file)).or_else(|_| std::fs::read(base.join("segmdl2.ttf")))
+            else {
+                continue;
+            };
+            fonts
+                .font_data
+                .insert(face.into(), FontData::from_owned(bytes).into());
+            let mut list = fonts.families[&FontFamily::Proportional].clone();
+            list.insert(0, face.into());
+            fonts.families.insert(
+                if face == "body" {
+                    FontFamily::Proportional
+                } else {
+                    FontFamily::Name(face.into())
+                },
+                list,
+            );
+        }
+    }
+    for face in ["icons", "strong"] {
+        let list = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .families
+            .entry(FontFamily::Name(face.into()))
+            .or_insert(list);
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w.max(1.), h.max(1.)))
+}
+fn fill(ui: &Ui, r: Rect, c: Color32, radius: u8) {
+    ui.painter().rect_filled(r, radius, c);
+}
+fn stroke(ui: &Ui, r: Rect, c: Color32, radius: u8) {
+    ui.painter()
+        .rect_stroke(r, radius, Stroke::new(1_f32, c), StrokeKind::Inside);
+}
+fn face(size: f32, bold: bool) -> FontId {
+    if bold {
+        FontId::new(size, FontFamily::Name("strong".into()))
+    } else {
+        FontId::proportional(size)
+    }
+}
+fn line(ui: &Ui, r: Rect, s: impl ToString, size: f32, c: Color32, bold: bool) {
+    let mut job = text::LayoutJob::simple_singleline(s.to_string(), face(size, bold), c);
+    job.wrap.max_width = r.width();
+    job.wrap.max_rows = 1;
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let y = r.center().y - galley.size().y * 0.5;
+    ui.painter()
+        .with_clip_rect(r)
+        .galley(pos2(r.left(), y), galley, c);
+}
+fn icon(ui: &Ui, r: Rect, code: u32, c: Color32, size: f32) {
+    let font = FontId::new(size, FontFamily::Name("icons".into()));
+    ui.painter().text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        char::from_u32(code).unwrap_or_default(),
+        font,
+        c,
+    );
+}
+fn hit(ui: &mut Ui, r: Rect) -> Response {
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    ui.interact(r, id, Sense::click())
+}
+fn tool(ui: &mut Ui, r: Rect, code: u32, tip: &str, on: bool, enabled: bool) -> bool {
+    let resp = hit(ui, r);
+    if on || resp.hovered() && enabled {
+        fill(
+            ui,
+            r,
+            if code == 0xe8bb && r.width() > 30. {
+                rgb(0xc42b1c)
+            } else if on {
+                SEL
+            } else {
+                HOVER
+            },
+            5,
+        );
+    }
+    icon(
+        ui,
+        r,
+        code,
+        if !enabled {
+            rgb(0x5e5c64)
+        } else if on {
+            LILAC
+        } else {
+            TEXT
+        },
+        if code == 0xe8bb || code == 0xe921 || code == 0xe922 {
+            11.
+        } else {
+            15.
+        },
+    );
+    resp.on_hover_text(tip).clicked() && enabled
+}
+fn named(ui: &mut Ui, r: Rect, word: &str, code: u32, active: bool) -> bool {
+    let rr = hit(ui, r);
+    if active || rr.hovered() {
+        fill(ui, r, if active { SEL } else { HOVER }, 7);
+    }
+    icon(
+        ui,
+        rect(r.left() + 6., r.top(), 22., r.height()),
+        code,
+        if active { LILAC } else { TEXT },
+        14.,
+    );
+    line(
+        ui,
+        rect(r.left() + 33., r.top(), r.width() - 34., r.height()),
+        word,
+        13.5,
+        TEXT,
+        false,
+    );
+    rr.clicked()
+}
+fn child(ui: &mut Ui, r: Rect, id: impl std::hash::Hash) -> Ui {
+    let mut u = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id)
+            .max_rect(r)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    u.set_clip_rect(r.intersect(ui.clip_rect()));
+    u.spacing_mut().item_spacing = Vec2::ZERO;
+    u
+}
+
+type Output<T> = Receiver<Result<T, String>>;
+#[derive(Default)]
+pub struct Shell {
+    pub split: bool,
+    pub gallery: bool,
+    pub details: bool,
+    pub collapsed: bool,
+    pub settings: bool,
+    pub address: bool,
+    pub search: bool,
+    pub clipboard: Option<(Action, PathBuf, Vec<String>)>,
+    pub cache: Cache,
+    pub tags: HashMap<PathBuf, usize>,
+    pub tag: Option<usize>,
+    pub show_tags: bool,
+    pub bench: Option<Output<[[f64; 4]; 2]>>,
+    pub results: Vec<[f64; 4]>,
+    pub calc: Option<(PathBuf, Output<String>)>,
+    pub values: HashMap<PathBuf, String>,
+    pub space: Vec<(PathBuf, u64, u64)>,
+    pub pinned: Vec<(String, PathBuf, u32)>,
+    pub tile: f32,
+    pub auto_gallery: bool,
+    pub seen: Option<PathBuf>,
+}
+
+impl Shell {
+    pub fn new(drives: &[PathBuf]) -> Self {
+        let mut s = Self {
+            tile: 177.,
+            auto_gallery: true,
+            ..Self::default()
+        };
+        let base = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        s.pinned.push(("Главная".into(), base.clone(), 0xe80f));
+        for (folder, title, id) in [
+            ("Desktop", "Рабочий стол", 0xe7f4),
+            ("Downloads", "Загрузки", 0xe896),
+            ("Documents", "Документы", 0xe8a5),
+            ("Pictures", "Изображения", 0xe8b9),
+            ("Music", "Музыка", 0xec4f),
+            ("Videos", "Видео", 0xe714),
+        ] {
+            let mut path = base.join(folder);
+            if !path.is_dir()
+                && let Some(cloud) = std::env::var_os("OneDrive")
+            {
+                for sub in [folder, title] {
+                    let p = PathBuf::from(&cloud).join(sub);
+                    if p.is_dir() {
+                        path = p;
+                        break;
+                    }
+                }
+            }
+            if path.is_dir() {
+                s.pinned.push((title.into(), path, id));
             }
         }
-        ctx.set_fonts(fonts);
+        s.measure(drives);
+        s
+    }
+    pub fn measure(&mut self, drives: &[PathBuf]) {
+        self.space = drives
+            .iter()
+            .map(|d| {
+                let (mut free, mut total) = (0, 0);
+                let name: Vec<_> = d.as_os_str().encode_wide().chain([0]).collect();
+                unsafe {
+                    GetDiskFreeSpaceExW(name.as_ptr(), &mut free, &mut total, std::ptr::null_mut());
+                }
+                (d.clone(), free, total)
+            })
+            .collect();
     }
 }
 
-fn symbol(p: &Painter, pos: Pos2, folder: bool, link: bool) {
-    let c = if link {
-        MUTED
-    } else if folder {
-        Color32::from_rgb(228, 156, 40)
-    } else {
-        Color32::from_rgb(84, 131, 199)
-    };
-    let r = |x, y, w, h| Rect::from_min_size(pos + vec2(x, y), vec2(w, h));
-    if folder {
-        p.rect_filled(r(0., 2., 9., 6.), 2., c);
-        p.rect_filled(r(0., 5., 19., 12.), 2., c);
-        p.rect_filled(
-            r(0., 7., 19., 10.),
-            2.,
-            if link {
-                LINE
+// Keep the background independent of the desktop wallpaper.
+fn surface(ui: &Ui, r: Rect, settings: bool) {
+    let mut mesh = Mesh::default();
+    let cols = 36;
+    for row in 0..=24 {
+        for col in 0..=cols {
+            let u = col as f32 / cols as f32;
+            let v = row as f32 / 24.;
+            let glow = |x: f32, y: f32, sx: f32, sy: f32| {
+                (-((u - x) / sx).powi(2) - ((v - y) / sy).powi(2)).exp()
+            };
+            let color = if settings {
+                let blue = glow(0.39, 0.49, 0.3, 0.65);
+                let amber = glow(0.94, 0.04, 0.23, 0.28);
+                Color32::from_rgb(
+                    28 + (7. * blue + 34. * amber) as u8,
+                    28 + (10. * blue + 13. * amber) as u8,
+                    32 + (20. * blue + 5. * amber) as u8,
+                )
             } else {
-                Color32::from_rgb(255, 195, 78)
-            },
-        );
-    } else {
-        p.rect_stroke(
-            r(2., 1., 14., 17.),
-            2.,
-            Stroke::new(1.3_f32, c),
-            StrokeKind::Inside,
-        );
-        for y in [6., 10., 14.] {
-            p.rect_filled(r(5., y, 8., 1.), 0., c);
+                let light = (8. * glow(0.29, 0.44, 0.26, 0.5)
+                    + 6. * glow(0.4, 0.8, 0.13, 0.65)
+                    + 4. * glow(0., 0.35, 0.38, 0.28)) as u8;
+                Color32::from_rgb(13 + light, 13 + light, 14 + light)
+            };
+            mesh.colored_vertex(r.min + r.size() * vec2(u, v), color);
+            if col > 0 && row > 0 {
+                let i = row * (cols + 1) + col;
+                mesh.add_triangle(i - cols - 2, i - 1, i);
+                mesh.add_triangle(i - cols - 2, i, i - cols - 1);
+            }
         }
     }
-    if link {
-        p.text(
-            pos + vec2(16., 12.),
-            Align2::CENTER_CENTER,
-            "!",
-            FontId::proportional(13.),
-            RED,
-        );
-    }
+    ui.painter().add(mesh);
 }
 
-fn mark(m: Mark) -> (&'static str, Color32) {
+fn file_icon(ui: &Ui, r: Rect, e: &Entry, big: bool) {
+    let (id, col) = if e.is_dir() {
+        (0xe8d5, rgb(0xffcf67))
+    } else {
+        match e.ext.as_ref() {
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" => (0xe91b, rgb(0x84b9ee)),
+            "xlsx" | "csv" | "xls" => (0xe9f9, rgb(0x64cca1)),
+            "pdf" => (0xea90, rgb(0xf38b80)),
+            "mp4" | "mkv" => (0xe714, LILAC),
+            "mp3" | "wav" => (0xec4f, LILAC),
+            "zip" | "7z" | "rar" => (0xf012, rgb(0xe2ba77)),
+            _ => (0xe8a5, rgb(0xa6c8ed)),
+        }
+    };
+    icon(ui, r, id, col, if big { 48. } else { 15. });
+}
+fn kind(e: &Entry) -> String {
+    if e.is_symlink() {
+        "Ссылка".into()
+    } else if e.is_dir() {
+        "Папка".into()
+    } else if e.ext.is_empty() {
+        "Файл".into()
+    } else {
+        format!("Файл {}", e.ext.to_uppercase())
+    }
+}
+fn thumb(ui: &Ui, r: Rect, photo: &media::Photo) {
+    let size = photo.texture.size_vec2();
+    let ratio = (r.width() / size.x).min(r.height() / size.y);
+    let area = Rect::from_center_size(r.center(), size * ratio);
+    Image::new(&photo.texture)
+        .corner_radius(3)
+        .paint_at(ui, area);
+}
+fn diff(m: Mark) -> (&'static str, Color32) {
     match m {
-        Mark::Unique => ("Только здесь", BLUE),
-        Mark::Newer => ("Новее", GREEN),
+        Mark::Unique => ("Только здесь", LILAC),
+        Mark::Newer => ("Новее", rgb(0x6fd4ad)),
         Mark::Older => ("Старее", MUTED),
         _ => ("Различия", RED),
     }
 }
 
-fn table(ui: &mut Ui, tab: &mut Tab, marks: Option<&Marks>) -> Option<usize> {
-    let w = ui.available_width() - 12.;
-    let show_date = w >= 475.;
-    let last = if show_date { 134. } else { 0. };
-    let size = if w >= 335. { 92. } else { 0. };
-    let name = w - last - size;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.;
-        for (k, text, width) in [
-            (SortKey::Name, "Имя", name),
-            (SortKey::Size, "Размер", size),
-            (SortKey::Modified, "Изменено", last),
-        ] {
-            if width == 0. {
-                continue;
+fn window_edges(ctx: &Context, r: Rect) {
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let Some(p) = ctx.pointer_hover_pos() else {
+        return;
+    };
+    use ResizeDirection::*;
+    let (l, t, b, a) = (
+        p.x < 5.,
+        p.y < 5.,
+        p.y > r.bottom() - 5.,
+        p.x > r.right() - 5.,
+    );
+    let (dir, mouse) = match (l, t, b, a) {
+        (true, true, _, _) => (NorthWest, CursorIcon::ResizeNwSe),
+        (_, _, true, true) => (SouthEast, CursorIcon::ResizeNwSe),
+        (true, _, true, _) => (SouthWest, CursorIcon::ResizeNeSw),
+        (_, true, _, true) => (NorthEast, CursorIcon::ResizeNeSw),
+        (true, _, _, _) => (West, CursorIcon::ResizeHorizontal),
+        (_, _, _, true) => (East, CursorIcon::ResizeHorizontal),
+        (_, true, _, _) => (North, CursorIcon::ResizeVertical),
+        (_, _, true, _) => (South, CursorIcon::ResizeVertical),
+        _ => return,
+    };
+    ctx.set_cursor_icon(mouse);
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+    }
+}
+
+impl Desk {
+    fn chrome(&mut self, ui: &mut Ui, w: f32, focus: Option<&str>) {
+        let ctx = ui.ctx().clone();
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if tool(
+            ui,
+            rect(8., 6., 32., 29.),
+            0xe89f,
+            "Боковая панель",
+            false,
+            true,
+        ) {
+            self.shell.collapsed = !self.shell.collapsed;
+        }
+        let pane = &mut self.panes[self.active];
+        let count = pane.tabs.len();
+        let width = ((w - 258.) / count as f32).min(219.);
+        let mut x = 47.;
+        let mut remove = None;
+        for (i, t) in pane.tabs.iter().enumerate() {
+            let active = pane.index == i && !self.shell.settings;
+            let r = rect(x, 6., width, 32.);
+            let rr = hit(ui, rect(x, 6., width - 28., 32.));
+            if active || rr.hovered() {
+                fill(ui, r, if active { rgb(0x242427) } else { HOVER }, 7);
+                stroke(ui, r, if active { rgb(0x55535a) } else { LINE }, 7);
             }
-            let current = k == tab.sort.key;
-            let arrow = if !current {
-                ""
-            } else if tab.sort.dir == SortDir::Asc {
-                "  ↑"
+            icon(ui, rect(x + 5., 6., 25., 32.), 0xe8b7, LILAC, 14.);
+            line(
+                ui,
+                rect(x + 32., 6., width - 62., 32.),
+                t.title(),
+                13.5,
+                TEXT,
+                false,
+            );
+            if rr.on_hover_text(t.path.display().to_string()).clicked() {
+                pane.index = i;
+                self.shell.settings = false;
+                self.shell.tag = None;
+            }
+            if tool(
+                ui,
+                rect(x + width - 27., 10., 24., 24.),
+                0xe8bb,
+                "Закрыть вкладку",
+                false,
+                true,
+            ) {
+                remove = Some(i);
+            }
+            x += width + 3.;
+        }
+        if let Some(i) = remove {
+            if count > 1 {
+                pane.close(i);
             } else {
-                "  ↓"
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+        ui.painter().circle(
+            pos2(x + 16.5, 21.5),
+            13.,
+            HOVER,
+            Stroke::new(1_f32, rgb(0x47474a)),
+        );
+        if tool(
+            ui,
+            rect(x + 2., 7., 29., 29.),
+            0xe710,
+            "Новая вкладка   Ctrl+T",
+            false,
+            count < 8,
+        ) {
+            pane.add(&ctx);
+            self.shell.settings = false;
+        }
+        let drag = ui.interact(
+            rect(x + 36., 5., w - x - 175., 34.),
+            Id::new("drag"),
+            Sense::click_and_drag(),
+        );
+        if drag.drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        if drag.double_clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        }
+        for (i, id, title, cmd) in [
+            (0, 0xe921, "Свернуть", ViewportCommand::Minimized(true)),
+            (
+                1,
+                if maximized { 0xe923 } else { 0xe922 },
+                "Размер окна",
+                ViewportCommand::Maximized(!maximized),
+            ),
+            (2, 0xe8bb, "Закрыть", ViewportCommand::Close),
+        ] {
+            if tool(
+                ui,
+                rect(w - 132. + i as f32 * 42., 5., 42., 31.),
+                id,
+                title,
+                false,
+                true,
+            ) {
+                ctx.send_viewport_cmd(cmd);
+            }
+        }
+        let tab = pane.tab();
+        let dy = if self.shell.gallery && !self.shell.settings {
+            7.
+        } else {
+            0.
+        };
+        for (i, code, tip, on) in [
+            (
+                0,
+                0xe72b,
+                "Назад",
+                !tab.back.is_empty() || self.shell.settings,
+            ),
+            (1, 0xe72a, "Вперёд", !tab.forward.is_empty()),
+            (2, 0xe74a, "Вверх", tab.path.parent().is_some()),
+            (3, 0xe72c, "Обновить   F5", true),
+        ] {
+            if tool(
+                ui,
+                rect(8. + i as f32 * 35., 47. - dy, 32., 32.),
+                code,
+                tip,
+                false,
+                on,
+            ) {
+                if !self.shell.settings {
+                    match i {
+                        0 | 1 => tab.travel(&ctx, i == 0),
+                        2 => tab.navigate(&ctx, tab.path.parent().unwrap().to_owned()),
+                        _ => tab.refresh(&ctx),
+                    }
+                }
+                self.shell.settings = false;
+                self.shell.tag = None;
+            }
+        }
+        let r = rect(154., 45. - dy, w - 174., 36.);
+        fill(ui, r, rgb(0x101012), 17);
+        stroke(ui, r, LINE, 17);
+        if tool(
+            ui,
+            rect(161., 48. - dy, 29., 30.),
+            0xe80f,
+            "Главная",
+            false,
+            true,
+        ) {
+            tab.navigate(&ctx, self.shell.pinned[0].1.clone());
+            self.shell.settings = false;
+            self.shell.tag = None;
+        }
+        if self.shell.settings {
+            line(
+                ui,
+                rect(199., 45. - dy, 400., 36.),
+                "Настройки    /    Тест скорости",
+                14.,
+                TEXT,
+                true,
+            );
+            if tool(
+                ui,
+                rect(w - 57., 48. - dy, 29., 29.),
+                0xe8bb,
+                "Вернуться к файлам   Esc",
+                false,
+                true,
+            ) {
+                self.shell.settings = false;
+            }
+            return;
+        }
+        let mut focus = focus;
+        if tool(
+            ui,
+            rect(w - 57., 48. - dy, 29., 29.),
+            0xe721,
+            "Фильтр   Ctrl+F",
+            self.shell.search || !tab.filter.query.is_empty(),
+            true,
+        ) {
+            if self.shell.search {
+                self.shell.search = false;
+                tab.filter.query.clear();
+                tab.rebuild();
+            } else {
+                focus = Some("filter");
+            }
+        }
+        if let Some(f) = focus {
+            self.shell.address = f == "path";
+            self.shell.search = f == "filter";
+        }
+        if self.shell.address || self.shell.search {
+            let search = self.shell.search;
+            let text = if search {
+                &mut tab.filter.query
+            } else {
+                &mut tab.address
             };
-            if ui
-                .add_sized(
-                    [width, 25.],
-                    Button::new(
-                        RichText::new(format!("{text}{arrow}"))
-                            .color(if current { BLUE } else { MUTED })
-                            .size(13.),
-                    )
-                    .frame(false),
-                )
-                .clicked()
-            {
-                tab.sort = tab.sort.toggled(k);
+            let field = ui.place(
+                rect(195., 48. - dy, w - 267., 30.),
+                TextEdit::singleline(text)
+                    .frame(false)
+                    .desired_width(w - 270.)
+                    .hint_text("Фильтр по имени, *.pdf, ext:jpg,png")
+                    .font(FontId::proportional(14.)),
+            );
+            if focus.is_some() {
+                field.request_focus();
+            }
+            if search && field.changed() {
                 tab.rebuild();
             }
-        }
-    });
-    let height = (ui.available_height() - 38.).max(60.);
-    let mut open = None;
-    let mut scroll = ScrollArea::vertical()
-        .id_salt("files")
-        .auto_shrink([false, false])
-        .max_height(height);
-    if std::mem::take(&mut tab.reset_scroll) {
-        scroll = scroll.vertical_scroll_offset(0.);
-    }
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 0.;
-        if tab.rows.is_empty() {
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), height),
-                Layout::centered_and_justified(Direction::TopDown),
-                |ui| {
-                    if tab.loading() {
-                        ui.spinner();
-                    } else if let Some(err) = &tab.error {
-                        ui.colored_label(RED, err);
-                    } else {
-                        ui.colored_label(
-                            MUTED,
-                            if tab.filter.query.is_empty() {
-                                "Нет видимых файлов"
-                            } else {
-                                "Совпадений нет"
-                            },
-                        );
-                    }
-                },
-            );
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                if search {
+                    tab.filter.query.clear();
+                    tab.rebuild();
+                }
+                self.shell.search = false;
+                self.shell.address = false;
+                tab.address = tab.path.display().to_string();
+            } else if field.lost_focus() && !search {
+                if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                    tab.navigate(&ctx, PathBuf::from(tab.address.trim().trim_matches('"')));
+                    self.shell.tag = None;
+                } else {
+                    tab.address = tab.path.display().to_string();
+                }
+                self.shell.address = false;
+            }
         } else {
-            scroll.show_rows(ui, 32., tab.rows.len(), |ui, range| {
-                for row in range {
-                    let i = tab.rows[row];
-                    let (r, response) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
-                    if response.clicked() || response.double_clicked() {
-                        let (ctrl, shift) = ui.input(|s| (s.modifiers.command, s.modifiers.shift));
-                        tab.select(row, ctrl, shift);
-                        if response.double_clicked() {
-                            open = Some(i);
-                        }
-                    }
-                    let e = &tab.all[i];
-                    let p = ui.painter();
-                    let fill = if tab.selected.contains(&i) {
-                        PALE
-                    } else if response.hovered() {
-                        BG
-                    } else {
-                        WHITE
-                    };
-                    p.rect_filled(r, 4., fill);
-                    let y = r.center().y;
-                    symbol(p, pos2(r.left() + 6., y - 10.), e.is_dir(), e.is_symlink());
-                    let at = |x| pos2(r.left() + x, y);
-                    let clipped = |a: f32, b: f32| {
-                        p.with_clip_rect(r.intersect(Rect::from_min_max(
-                            pos2(r.left() + a, r.top()),
-                            pos2(r.left() + b, r.bottom()),
-                        )))
-                    };
-                    clipped(29., name - 5.).text(
-                        at(32.),
-                        Align2::LEFT_CENTER,
-                        e.shown(),
-                        FontId::proportional(14.5),
-                        if e.is_symlink() { MUTED } else { INK },
+            let mut parts: Vec<_> = tab.path.ancestors().map(Path::to_owned).collect();
+            parts.reverse();
+            let start = parts.len().saturating_sub(((w - 308.) / 132.) as usize);
+            let mut x = 192.;
+            for (i, p) in parts.iter().enumerate().skip(start) {
+                let label = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                let text = label.trim_end_matches('\\');
+                icon(ui, rect(x, 46. - dy, 18., 34.), 0xe76c, MUTED, 10.);
+                x += 20.;
+                let last = i + 1 == parts.len();
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(text.into(), face(14., last), TEXT)
+                    .size()
+                    .x
+                    .min(if last { 230. } else { 106. })
+                    + 10.;
+                let area = rect(x, 48. - dy, width, 30.);
+                let rr = hit(ui, area);
+                if rr.hovered() {
+                    fill(ui, area, HOVER, 5);
+                }
+                line(
+                    ui,
+                    area.shrink2(vec2(5., 0.)),
+                    text,
+                    14.,
+                    if last { TEXT } else { SUB },
+                    last,
+                );
+                if rr.clicked() {
+                    tab.navigate(&ctx, p.clone());
+                    self.shell.tag = None;
+                }
+                x += width;
+            }
+            if x < w - 67.
+                && hit(ui, rect(x, 47. - dy, w - x - 67., 32.))
+                    .on_hover_text("Изменить путь   Ctrl+L")
+                    .clicked()
+            {
+                self.shell.address = true;
+                self.want_path = true;
+            }
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, r: Rect) {
+        let ctx = ui.ctx().clone();
+        let bottom = r.bottom() - 44.;
+        let compact = self.shell.gallery;
+        let mut inside = child(
+            ui,
+            Rect::from_min_max(r.min, pos2(r.right(), bottom)),
+            "nav",
+        );
+        let w = r.width() - 19.;
+        let nav_scroll = ScrollArea::vertical()
+            .id_salt("pins")
+            .auto_shrink([false, false]);
+        let pins = |ui: &mut Ui| {
+            let x = ui.min_rect().left() + 10.;
+            let mut y = ui.min_rect().top() + 4.;
+            let tab = self.panes[self.active].tab();
+            let group = |ui: &Ui, y: &mut f32, title: &str| {
+                *y += if compact { 4. } else { 9. };
+                line(ui, rect(x + 7., *y, w, 24.), title, 12., MUTED, false);
+                *y += 24.;
+            };
+            for (i, (title, path, code)) in self.shell.pinned.iter().enumerate() {
+                if i == 1 {
+                    group(ui, &mut y, "Закреплено");
+                }
+                let area = rect(x, y, w, if compact { 27. } else { 31. });
+                let rr = hit(ui, area);
+                let current = path == &tab.path && !self.shell.settings;
+                if current || rr.hovered() {
+                    fill(ui, area, if current { SEL } else { HOVER }, 13);
+                }
+                if current {
+                    stroke(ui, area, rgb(0x58545e), 13);
+                }
+                icon(ui, rect(x + 5., y, 23., area.height()), *code, LILAC, 15.);
+                line(
+                    ui,
+                    rect(x + 33., y, w - 37., area.height()),
+                    title,
+                    14.,
+                    TEXT,
+                    false,
+                );
+                if rr.on_hover_text(path.display().to_string()).clicked() {
+                    tab.navigate(&ctx, path.clone());
+                    self.shell.settings = false;
+                    self.shell.tag = None;
+                }
+                y += if compact { 27. } else { 33. };
+            }
+            let short = r.height() < 530.;
+            if short {
+                y += 9.;
+                if named(ui, rect(x, y, w, 32.), "Корзина", 0xe74d, false) {
+                    files::recycle_folder();
+                }
+                y += 39.;
+            }
+            group(ui, &mut y, "Диски");
+            for (path, free, total) in &self.shell.space {
+                let rr = hit(ui, rect(x, y, w, 42.));
+                if rr.hovered() || &tab.path == path {
+                    fill(ui, rr.rect, HOVER, 7);
+                }
+                icon(ui, rect(x + 5., y, 23., 30.), 0xeda2, SUB, 15.);
+                let d = path.display().to_string();
+                line(
+                    ui,
+                    rect(x + 33., y, w - 38., 30.),
+                    format!("Локальный диск ({})", d.trim_end_matches('\\')),
+                    13.,
+                    TEXT,
+                    false,
+                );
+                fill(ui, rect(x + 33., y + 31., w - 43., 2.), LINE, 1);
+                if *total > 0 {
+                    fill(
+                        ui,
+                        rect(
+                            x + 33.,
+                            y + 31.,
+                            (w - 43.) * (1. - *free as f32 / *total as f32),
+                            2.,
+                        ),
+                        LILAC,
+                        1,
                     );
-                    if size > 0. && !e.is_dir() {
-                        clipped(name, name + size).text(
-                            at(name + size - 9.),
-                            Align2::RIGHT_CENTER,
-                            format::size(e.size),
-                            FontId::proportional(12.5),
-                            MUTED,
-                        );
-                    }
-                    if show_date {
-                        if let Some(m) = marks.and_then(|m| m.get(&e.name)) {
-                            let (word, c) = mark(m);
-                            p.text(
-                                at(name + size + 8.),
-                                Align2::LEFT_CENTER,
-                                word,
-                                FontId::proportional(13.),
-                                c,
-                            );
+                }
+                if rr
+                    .on_hover_text(format!(
+                        "Свободно {} из {}",
+                        format::size(*free),
+                        format::size(*total)
+                    ))
+                    .clicked()
+                {
+                    tab.navigate(&ctx, path.clone());
+                    self.shell.settings = false;
+                    self.shell.tag = None;
+                }
+                y += 43.;
+            }
+            group(ui, &mut y, "Метки");
+            for (id, (name, c)) in TAGS.iter().enumerate() {
+                let rr = hit(ui, rect(x, y, w, 28.));
+                if rr.hovered() || self.shell.tag == Some(id) {
+                    fill(ui, rr.rect, HOVER, 6);
+                }
+                icon(ui, rect(x + 6., y, 22., 28.), 0xe8ec, *c, 15.);
+                line(ui, rect(x + 33., y, w - 36., 28.), name, 13.5, TEXT, false);
+                if rr.on_hover_text("Фильтр по метке в текущей папке. Назначить метку можно на панели инструментов.").clicked(){
+                    self.shell.tag=if self.shell.tag==Some(id){None}else{Some(id)};self.compare=false;
+                    tab.selected.clear();self.shell.settings=false;
+                }
+                y += 29.;
+            }
+            y += 5.;
+            if !short && named(ui, rect(x, y, w, 32.), "Корзина", 0xe74d, false) {
+                files::recycle_folder();
+            }
+            ui.allocate_space(vec2(w, (y + 38. - ui.min_rect().top()).max(1.)));
+        };
+        nav_scroll.show(&mut inside, pins);
+        fill(ui, rect(r.left() + 10., bottom, w, 1.), LINE, 0);
+        if named(
+            ui,
+            rect(r.left() + 10., bottom + 5., w, 32.),
+            "Настройки",
+            0xe713,
+            self.shell.settings,
+        ) {
+            self.shell.settings = !self.shell.settings;
+        }
+    }
+
+    pub(crate) fn keep(&mut self, action: Action) {
+        let t = self.panes[self.active].current();
+        if t.selected.is_empty() {
+            return;
+        }
+        self.shell.clipboard = Some((action, t.path.clone(), t.names()));
+        self.status = format!(
+            "Выбрано {}. Откройте папку назначения и нажмите «Вставить».",
+            t.selected.len()
+        );
+        self.failed = false;
+    }
+    fn paste(&mut self) {
+        if self.working.is_some() || self.pending.is_some() {
+            return;
+        }
+        if let Some((action, source, names)) = &self.shell.clipboard {
+            let tab = self.panes[self.active].current();
+            if !tab.ready() {
+                return;
+            }
+            self.pending = Some(Job {
+                action: *action,
+                source: source.clone(),
+                names: names.clone(),
+                target: tab.path.clone(),
+                input: String::new(),
+            });
+            self.first = true;
+        }
+    }
+    fn tools(&mut self, ui: &mut Ui, r: Rect) {
+        let ctx = ui.ctx().clone();
+        fill(ui, r, rgb(0x111113), 6);
+        let y = r.center().y - 15.;
+        let mut x = r.left() + 8.;
+        if named(ui, rect(x, y, 95., 30.), "Создать", 0xe948, false) {
+            self.ask(Action::New);
+        }
+        x += 103.;
+        fill(ui, rect(x, y + 5., 1., 20.), LINE, 0);
+        x += 8.;
+        let tab = self.panes[self.active].current();
+        let n = tab.selected.len();
+        let free = self.working.is_none();
+        let buttons = [
+            (0xe8c6, "Вырезать   Ctrl+X", n > 0),
+            (0xe8c8, "Копировать   Ctrl+C", n > 0),
+            (0xe77f, "Вставить   Ctrl+V", self.shell.clipboard.is_some()),
+            (0xe8ac, "Переименовать   F2", n == 1),
+            (0xe72d, "Копировать путь", true),
+            (0xe74d, "В корзину   Del", n > 0),
+            (0xe8ec, "Назначить метку", n > 0),
+            (0xe90f, "Настройки и тест скорости", true),
+        ];
+        for (i, (id, title, enabled)) in buttons.into_iter().enumerate() {
+            if tool(ui, rect(x, y, 31., 30.), id, title, false, enabled && free) {
+                match i {
+                    0 => self.keep(Action::Move),
+                    1 => self.keep(Action::Copy),
+                    2 => self.paste(),
+                    3 => self.ask(Action::Rename),
+                    4 => {
+                        let tab = self.panes[self.active].current();
+                        ctx.copy_text(if n == 0 {
+                            tab.path.display().to_string()
                         } else {
-                            p.text(
-                                at(name + size + 8.),
-                                Align2::LEFT_CENTER,
-                                format::datetime_full(e.modified_ms),
-                                FontId::proportional(12.5),
-                                MUTED,
-                            );
-                        }
-                    } else if let Some(m) = marks.and_then(|m| m.get(&e.name)) {
-                        p.circle_filled(at(3.), 3., mark(m).1);
+                            tab.names()
+                                .iter()
+                                .map(|name| tab.path.join(name).display().to_string())
+                                .collect::<Vec<_>>()
+                                .join("\r\n")
+                        });
+                        self.status = "Путь скопирован".into();
+                        self.failed = false;
                     }
-                    response.on_hover_ui(|ui| {
-                        ui.label(e.shown());
-                        if e.is_symlink() {
-                            ui.label("Точка повторной обработки. Переход отключён.");
+                    5 => self.ask(Action::Recycle),
+                    6 => self.shell.show_tags = true,
+                    _ => self.shell.settings = true,
+                }
+            }
+            x += 34.;
+        }
+        let right = r.right() - 8.;
+        for (i, (id, title, on)) in [
+            (0xe8a0, "Свойства и предпросмотр", self.shell.details),
+            (
+                if self.shell.gallery { 0xea37 } else { 0xf0e2 },
+                "Список / галерея",
+                self.shell.gallery,
+            ),
+            (0xe8cb, "Изменить направление сортировки", false),
+            (0xe71c, "Фильтр по имени", self.shell.search),
+            (0xe7c4, "Две панели", self.shell.split),
+            (0xe9e9, "Сравнить содержимое панелей", self.compare),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if tool(
+                ui,
+                rect(right - 32. - i as f32 * 36., y, 32., 30.),
+                id,
+                title,
+                on,
+                true,
+            ) {
+                let t = self.panes[self.active].tab();
+                match i {
+                    0 => self.shell.details = !self.shell.details,
+                    1 => {
+                        self.shell.gallery = !self.shell.gallery;
+                        t.reset_scroll = true;
+                    }
+                    2 => {
+                        t.sort.dir = t.sort.dir.flip();
+                        t.rebuild();
+                    }
+                    3 => {
+                        self.shell.search = !self.shell.search;
+                        if !self.shell.search {
+                            t.filter.query.clear();
+                            t.rebuild();
                         }
-                        if let Some(m) = marks.and_then(|m| m.get(&e.name)) {
-                            let (word, c) = mark(m);
-                            ui.colored_label(c, word);
+                    }
+                    4 => {
+                        self.shell.split = !self.shell.split;
+                        if !self.shell.split {
+                            self.compare = false;
                         }
-                    });
+                    }
+                    _ => {
+                        self.compare = !self.compare;
+                        if self.compare {
+                            self.shell.split = true;
+                            self.shell.gallery = false;
+                            self.shell.details = false;
+                            self.shell.tag = None;
+                        }
+                    }
+                }
+            }
+        }
+        fill(ui, rect(r.left(), r.bottom() - 1., r.width(), 1.), LINE, 0);
+    }
+
+    fn details(&mut self, ui: &mut Ui, r: Rect) {
+        fill(ui, rect(r.left(), r.top(), 1., r.height()), LINE, 0);
+        let ctx = ui.ctx().clone();
+        let t = self.panes[self.active].current();
+        let Some(&idx) = t.selected.first() else {
+            icon(
+                ui,
+                rect(r.left(), r.top() + 72., r.width(), 48.),
+                0xe8a1,
+                MUTED,
+                32.,
+            );
+            line(
+                ui,
+                rect(r.left() + 28., r.top() + 124., r.width() - 37., 30.),
+                "Выберите файл",
+                14.,
+                SUB,
+                false,
+            );
+            return;
+        };
+        let e = &t.all[idx];
+        let path = t.path.join(e.name.as_ref());
+        let mut body = child(ui, r.shrink(11.), "props");
+        ScrollArea::vertical().show(&mut body, |ui| {
+            let x = ui.min_rect().left();
+            let mut y = ui.min_rect().top();
+            let w = r.width() - 24.;
+            let area = rect(x, y, w, w * 0.83);
+            fill(ui, area, rgb(0x1e1e20), 6);
+            let mut info = None;
+            if let Some(photo) = self.shell.cache.get(&ctx, &t.path, e) {
+                thumb(ui, area, photo);
+                info = Some(photo.info.clone());
+            } else {
+                file_icon(ui, area, e, true);
+            }
+            y += area.height() + 7.;
+            line(ui, rect(x, y, w, 30.), &e.name, 14., TEXT, true);
+            y += 36.;
+            fill(ui, rect(x, y, w, 1.), LINE, 0);
+            y += 10.;
+            for (key, value) in [
+                ("Тип", Some(kind(e))),
+                (
+                    "Размер",
+                    if e.is_dir() {
+                        self.shell.values.get(&path).cloned()
+                    } else {
+                        Some(format::size(e.size))
+                    },
+                ),
+                (
+                    "Размеры",
+                    info.as_deref()
+                        .and_then(|v| v.split_once(" · "))
+                        .map(|(dims, _)| dims.into()),
+                ),
+                (
+                    "Глубина",
+                    info.as_deref()
+                        .and_then(|v| v.split_once(" · "))
+                        .map(|(_, bits)| bits.into()),
+                ),
+                ("Изменён", Some(format::datetime_full(e.modified_ms))),
+                ("Создан", Some(format::datetime_full(e.created_ms))),
+                ("Папка", Some(t.path.display().to_string())),
+            ] {
+                let Some(value) = value else { continue };
+                line(ui, rect(x, y, 65., 23.), key, 12., MUTED, false);
+                let a = rect(x + 68., y, w - 68., 23.);
+                line(ui, a, &value, 12., TEXT, false);
+                hit(ui, a).on_hover_text(value);
+                y += 24.;
+            }
+            y += 10.;
+            if !e.is_symlink() && self.shell.calc.is_none() {
+                let text = if e.is_dir() {
+                    "Размер папки"
+                } else {
+                    "Вычислить SHA-256"
+                };
+                if ui
+                    .place(
+                        rect(x, y, w, 33.),
+                        Button::new(RichText::new(text).color(TEXT))
+                            .fill(rgb(0x212123))
+                            .min_size(vec2(w, 33.)),
+                    )
+                    .clicked()
+                {
+                    let p = path.clone();
+                    let dir = e.is_dir();
+                    self.shell.calc = Some((
+                        path.clone(),
+                        model::run(&ctx, move || {
+                            if dir {
+                                media::folder_size(&p)
+                            } else {
+                                media::hash(&p)
+                            }
+                        }),
+                    ));
+                }
+            } else if self.shell.calc.is_some() {
+                line(ui, rect(x, y, w, 32.), "Вычисление…", 13., SUB, false);
+            }
+            y += 44.;
+            if !e.is_dir()
+                && let Some(s) = self.shell.values.get(&path)
+            {
+                for text in s.as_bytes().chunks(24) {
+                    line(
+                        ui,
+                        rect(x, y, w, 18.),
+                        String::from_utf8_lossy(text),
+                        12.,
+                        SUB,
+                        false,
+                    );
+                    y += 18.;
+                }
+                if named(ui, rect(x, y, w, 30.), "Копировать хеш", 0xe8c8, false) {
+                    ctx.copy_text(s.clone());
+                }
+                y += 40.;
+            }
+            ui.allocate_space(vec2(w, y - ui.min_rect().top()));
+        });
+    }
+
+    fn preferences(&mut self, ui: &mut Ui, r: Rect) {
+        let mut area = child(
+            ui,
+            r.shrink2(vec2((r.width() * 0.044).round(), 23.)),
+            "settings",
+        );
+        let prefs = |ui: &mut Ui| {
+            ui.visuals_mut().override_text_color = Some(TEXT);
+            ui.spacing_mut().item_spacing = vec2(14., 10.);
+            let orange = rgb(0xff7738);
+            let gray = rgb(0x51515e);
+            let running = self.shell.bench.is_some();
+            let ready = !self.shell.results.is_empty();
+            ui.horizontal(|ui| {
+                ui.heading(RichText::new("Тест скорости").size(21.).strong());
+                let label = if running {
+                    "Измеряем…"
+                } else if ready {
+                    "Повторить"
+                } else {
+                    "Запустить два замера"
+                };
+                if ui
+                    .add_enabled(!running, Button::new(label).fill(rgb(0x393942)))
+                    .clicked()
+                {
+                    let previous = self.shell.results.first().copied();
+                    self.shell.bench = Some(model::run(ui.ctx(), move || {
+                        let baseline = match previous {
+                            Some(t) => t,
+                            None => media::benchmark()?,
+                        };
+                        Ok([media::benchmark()?, baseline])
+                    }));
                 }
             });
+            ui.label(RichText::new("Два последовательных запуска RustyFiles Lite во временной папке. Чем меньше время, тем лучше.").color(SUB));
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 390.), Sense::hover());
+            let x = r.left();
+            let w = r.width();
+            let label_width = (w * 0.306).max(204.);
+            let chart = x + label_width;
+            let col = r.right() - 88.;
+            for (x0, title) in [(x, "Тест"), (chart, "Время"), (col, "Ускорение")]
+            {
+                line(ui, rect(x0, r.top(), 120., 34.), title, 14., MUTED, false);
+            }
+            for (i, (title, sub)) in [
+                ("Открытие папки", "1 000 файлов"),
+                ("Сортировка", "1 000 имён"),
+                ("Миниатюры", "20 кадров PNG, 800 × 450"),
+                ("Копирование", "100 файлов по 1 КБ"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let y = r.top() + 34. + i as f32 * 82.;
+                fill(ui, rect(x, y, w, 1.), rgb(0x35353c), 0);
+                line(
+                    ui,
+                    rect(x, y + 14., label_width - 10., 26.),
+                    title,
+                    18.,
+                    TEXT,
+                    true,
+                );
+                line(
+                    ui,
+                    rect(x, y + 42., label_width - 10., 23.),
+                    sub,
+                    14.,
+                    SUB,
+                    false,
+                );
+                if let [now, prev] = self.shell.results.as_slice() {
+                    let peak = now[i].max(prev[i]).max(0.0001);
+                    for (j, a) in [now, prev].into_iter().enumerate() {
+                        let width = ((col - chart - 129.) * (a[i] / peak) as f32).max(4.);
+                        let yy = y + 22. + j as f32 * 25.;
+                        fill(
+                            ui,
+                            rect(chart, yy, width, 11.),
+                            if j == 0 { orange } else { gray },
+                            6,
+                        );
+                        line(
+                            ui,
+                            rect(chart + width + 10., yy - 7., 114., 25.),
+                            format!("{:.2} мс", a[i]),
+                            14.,
+                            if j == 0 { TEXT } else { SUB },
+                            false,
+                        );
+                    }
+                    if now[i] > 0. {
+                        line(
+                            ui,
+                            rect(col, y, 88., 82.),
+                            format!("{:.2}×", prev[i] / now[i]),
+                            24.,
+                            orange,
+                            true,
+                        );
+                    }
+                } else {
+                    line(
+                        ui,
+                        rect(chart, y, col - chart, 82.),
+                        if running {
+                            "Идёт замер…"
+                        } else {
+                            "Нет замеров"
+                        },
+                        14.,
+                        MUTED,
+                        false,
+                    );
+                }
+            }
+            fill(ui, rect(x, r.bottom() - 28., w, 1.), rgb(0x35353c), 0);
+            let (legend, _) = ui.allocate_exact_size(vec2(w, 24.), Sense::hover());
+            for (dx, c, title) in [
+                (0., orange, "Текущий замер"),
+                (175., gray, "Предыдущий замер"),
+            ] {
+                fill(ui, rect(x + dx, legend.center().y - 4., 21., 9.), c, 5);
+                line(
+                    ui,
+                    rect(x + dx + 29., legend.top(), 145., 24.),
+                    title,
+                    14.,
+                    SUB,
+                    false,
+                );
+            }
+            line(
+                ui,
+                rect(legend.right() - 251., legend.top(), 251., 24.),
+                concat!(
+                    "RustyFiles Lite ",
+                    env!("CARGO_PKG_VERSION"),
+                    "   /   Windows x64"
+                ),
+                14.,
+                SUB,
+                false,
+            );
+            ui.add_space(11.);
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.hidden, "Показывать скрытые файлы");
+                ui.checkbox(&mut self.shell.auto_gallery, "Галерея для папок с фото");
+                ui.add(Slider::new(&mut self.shell.tile, 125.0..=255.).text("Размер плитки"));
+            });
+            if self.failed {
+                ui.colored_label(RED, &self.status);
+            }
+        };
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(&mut area, prefs);
+    }
+
+    pub fn draw(&mut self, ctx: &Context) {
+        self.poll(ctx);
+        self.shell.cache.poll(ctx);
+        if let Some((path, rx)) = &self.shell.calc
+            && let Ok(result) = rx.try_recv()
+        {
+            match result {
+                Ok(value) => {
+                    self.shell.values.insert(path.clone(), value);
+                }
+                Err(e) => {
+                    self.status = e;
+                    self.failed = true;
+                }
+            }
+            self.shell.calc = None;
         }
-    });
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "Объектов  {}     Выбрано  {}",
-                tab.rows.len(),
-                tab.selected.len()
-            ))
-            .size(13.)
-            .color(MUTED),
+        if let Some(rx) = &self.shell.bench
+            && let Ok(result) = rx.try_recv()
+        {
+            match result {
+                Ok(t) => {
+                    self.shell.results = t.to_vec();
+                    self.failed = false;
+                }
+                Err(e) => {
+                    self.failed = true;
+                    self.status = e;
+                }
+            }
+            self.shell.bench = None;
+        }
+        if let Some(tag) = self.shell.tag {
+            for pane in &mut self.panes {
+                let t = pane.tab();
+                t.selected.retain(|&i| {
+                    self.shell.tags.get(&t.path.join(t.all[i].name.as_ref())) == Some(&tag)
+                });
+            }
+        }
+        if self.shell.settings && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.shell.settings = false;
+        }
+        let tab = self.panes[self.active].current();
+        if self.shell.seen.as_ref() != Some(&tab.path) && tab.ready() {
+            self.shell.seen = Some(tab.path.clone());
+            self.shell.tag = None;
+            if self.shell.auto_gallery && !self.shell.split {
+                let pictures = tab
+                    .rows
+                    .iter()
+                    .filter(|&&i| media::supported(&tab.all[i]))
+                    .count();
+                self.shell.gallery = pictures > 0 && pictures * 2 >= tab.rows.len();
+                self.shell.details = self.shell.gallery;
+            }
+        }
+        let focus = if std::mem::take(&mut self.want_path) {
+            Some("path")
+        } else if self.shell.show_tags || self.shell.settings {
+            None
+        } else {
+            self.keys(ctx)
+        };
+        if !ctx.wants_keyboard_input()
+            && self.pending.is_none()
+            && self.working.is_none()
+            && !self.shell.settings
+            && !self.shell.show_tags
+        {
+            for event in ctx.input(|i| i.events.clone()) {
+                match event {
+                    Event::Copy => self.keep(Action::Copy),
+                    Event::Cut => self.keep(Action::Move),
+                    Event::Paste(_) => self.paste(),
+                    _ => {}
+                }
+            }
+        }
+        CentralPanel::default()
+            .frame(Frame::new().fill(BG))
+            .show(ctx, |ui| {
+                let bounds = ui.max_rect();
+                let (w, h) = (bounds.width(), bounds.height());
+                let left = if self.shell.collapsed || self.shell.settings {
+                    8.
+                } else if self.shell.gallery {
+                    178.
+                } else {
+                    (w * 0.184).clamp(192., 232.)
+                };
+                let compact = self.shell.gallery && !self.shell.settings;
+                let top = if compact { 77. } else { 87. };
+                let bar = if compact { 35. } else { 43. };
+                let content_top = top + bar;
+                let right = w - 9.;
+                let bottom = h - 9.;
+                self.chrome(ui, w, focus);
+                if !self.shell.collapsed && !self.shell.settings {
+                    self.sidebar(ui, rect(0., top, left, bottom - top));
+                }
+                let main = rect(left, top, right - left, bottom - top);
+                surface(ui, main, self.shell.settings);
+                if self.shell.settings {
+                    self.preferences(ui, main);
+                } else {
+                    self.tools(ui, rect(left, top, right - left, bar));
+                    let details = if self.shell.details && (!self.shell.split || w >= 1200.) {
+                        (w * 0.148).clamp(209., 248.)
+                    } else {
+                        0.
+                    };
+                    if details > 0. {
+                        self.details(
+                            ui,
+                            rect(
+                                right - details,
+                                content_top,
+                                details,
+                                bottom - content_top - 30.,
+                            ),
+                        );
+                    }
+                    let count = if self.shell.split { 2 } else { 1 };
+                    let pw = (right - left - details) / count as f32;
+                    let start = self.active;
+                    for i in 0..count {
+                        let n = if count == 1 { start } else { i };
+                        let area = rect(
+                            left + i as f32 * pw,
+                            content_top,
+                            pw,
+                            bottom - content_top - 30.,
+                        );
+                        let marks = self
+                            .stats
+                            .as_ref()
+                            .map(|(_, m)| if n == 0 { &m.left } else { &m.right });
+                        let tab = self.panes[n].tab();
+                        let mut content = area;
+                        if count == 2 {
+                            fill(
+                                ui,
+                                rect(area.left(), area.top(), pw, 28.),
+                                if n == self.active { SEL } else { SURFACE },
+                                0,
+                            );
+                            line(
+                                ui,
+                                rect(area.left() + 10., area.top(), pw - 18., 28.),
+                                tab.path.display(),
+                                12.,
+                                if n == self.active { LILAC } else { SUB },
+                                false,
+                            );
+                            fill(
+                                ui,
+                                rect(area.left(), area.top(), 1., area.height()),
+                                LINE,
+                                0,
+                            );
+                            content.min.y += 28.;
+                        }
+                        if ctx.input(|s| {
+                            s.pointer.any_pressed()
+                                && s.pointer.interact_pos().is_some_and(|p| area.contains(p))
+                        }) {
+                            self.active = n;
+                        }
+                        let mut body = child(ui, content, ("body", n, self.panes[n].index));
+                        let tab = self.panes[n].tab();
+                        if let Some(i) = listing(&mut body, content, tab, &mut self.shell, marks) {
+                            let path = tab.path.join(tab.all[i].name.as_ref());
+                            if tab.all[i].is_dir() {
+                                tab.navigate(ctx, path);
+                                self.status.clear();
+                                self.shell.tag = None;
+                            } else if let Err(e) = files::open_document(&path) {
+                                self.failed = true;
+                                self.status = e.to_string();
+                            }
+                        }
+                    }
+                    fill(ui, rect(left, bottom - 30., right - left, 1.), LINE, 0);
+                    let t = self.panes[self.active].current();
+                    let bytes = t
+                        .selected
+                        .iter()
+                        .map(|&i| t.all[i].size)
+                        .fold(0u64, u64::saturating_add);
+                    let n = if let Some(tag) = self.shell.tag {
+                        t.rows
+                            .iter()
+                            .filter(|&&i| {
+                                self.shell.tags.get(&t.path.join(t.all[i].name.as_ref()))
+                                    == Some(&tag)
+                            })
+                            .count()
+                    } else {
+                        t.rows.len()
+                    };
+                    let summary = if t.selected.is_empty() {
+                        format!("Объектов  {n}")
+                    } else {
+                        format!(
+                            "Объектов  {n}     Выбрано  {}  ·  {}",
+                            t.selected.len(),
+                            format::size(bytes)
+                        )
+                    };
+                    line(
+                        ui,
+                        rect(left + 12., bottom - 30., 295., 29.),
+                        summary,
+                        12.,
+                        SUB,
+                        false,
+                    );
+                    let status = if self.shell.tag.is_some() {
+                        "Фильтр по метке. Нажмите метку ещё раз для сброса."
+                    } else {
+                        &self.status
+                    };
+                    let a = rect(left + 314., bottom - 30., right - left - 324., 29.);
+                    line(
+                        ui,
+                        a,
+                        status,
+                        12.,
+                        if self.failed { RED } else { SUB },
+                        false,
+                    );
+                    if !status.is_empty() {
+                        hit(ui, a).on_hover_text(status);
+                    }
+                }
+                stroke(ui, main, LINE, 7);
+                stroke(ui, bounds, rgb(0x39383e), 7);
+                window_edges(ctx, bounds);
+            });
+        if self.shell.show_tags {
+            let mut selected = None;
+            let response = Modal::new(Id::new("tags")).show(ctx, |ui| {
+                ui.set_width(258.);
+                ui.heading("Метка на время сеанса");
+                for (i, (s, c)) in TAGS.iter().enumerate() {
+                    if ui.button(RichText::new(*s).color(*c)).clicked() {
+                        selected = Some(i);
+                    }
+                }
+                if ui.button("Снять метку").clicked() {
+                    selected = Some(TAGS.len());
+                }
+            });
+            if let Some(i) = selected {
+                let tab = self.panes[self.active].current();
+                for n in tab.names() {
+                    let p = tab.path.join(n);
+                    if i < TAGS.len() {
+                        self.shell.tags.insert(p, i);
+                    } else {
+                        self.shell.tags.remove(&p);
+                    }
+                }
+                self.shell.show_tags = false;
+                self.shell.tag = None;
+            }
+            if response.should_close() {
+                self.shell.show_tags = false;
+            }
+        }
+        self.dialog(ctx);
+    }
+}
+
+fn listing(
+    ui: &mut Ui,
+    r: Rect,
+    t: &mut Tab,
+    s: &mut Shell,
+    marks: Option<&Marks>,
+) -> Option<usize> {
+    let ctx = ui.ctx().clone();
+    let gallery = s.gallery;
+    let w = r.width() - if gallery { 38. } else { 10. };
+    let columns = if gallery {
+        ((w / s.tile).floor() as usize).max(1)
+    } else {
+        1
+    };
+    let width = w / columns as f32;
+    let rh = if gallery {
+        (width * 1.13).clamp(152., 232.)
+    } else {
+        30.
+    };
+    let size = if w > 360. { 94. } else { 0. };
+    let ty = if w > 650. { 130. } else { 0. };
+    let date = if w > 470. { 137. } else { 0. };
+    let name = w - size - ty - date;
+    let mut files = r;
+    if gallery {
+        files.min.x += 4.;
+    }
+    if !gallery {
+        let mut x = r.left();
+        for (k, text, col) in [
+            (SortKey::Name, "Имя", name),
+            (SortKey::Modified, "Дата изменения", date),
+            (SortKey::Type, "Тип", ty),
+            (SortKey::Size, "Размер", size),
+        ] {
+            if col <= 0. {
+                continue;
+            }
+            let a = rect(x, r.top(), col, 31.);
+            let rr = hit(ui, a);
+            if rr.hovered() {
+                fill(ui, a, HOVER, 3);
+            }
+            line(
+                ui,
+                rect(x + 15., r.top(), col - 20., 31.),
+                text,
+                12.,
+                SUB,
+                true,
+            );
+            if t.sort.key == k {
+                icon(
+                    ui,
+                    rect(
+                        x + if k == SortKey::Name { 46. } else { col - 20. },
+                        r.top(),
+                        15.,
+                        31.,
+                    ),
+                    if t.sort.dir == SortDir::Asc {
+                        0xe70e
+                    } else {
+                        0xe70d
+                    },
+                    TEXT,
+                    10.,
+                );
+            }
+            if rr.clicked() {
+                t.sort = t.sort.toggled(k);
+                t.rebuild();
+            }
+            x += col;
+        }
+        fill(ui, rect(r.left(), r.top() + 31., r.width(), 1.), LINE, 0);
+        files.min.y += 34.;
+    }
+    let ids: Vec<usize> = if let Some(tag) = s.tag {
+        t.rows
+            .iter()
+            .enumerate()
+            .filter(|&(_, &i)| s.tags.get(&t.path.join(t.all[i].name.as_ref())) == Some(&tag))
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        vec![]
+    };
+    let total = if s.tag.is_some() {
+        ids.len()
+    } else {
+        t.rows.len()
+    };
+    if total == 0 {
+        let text = if t.loading() {
+            "Чтение папки…"
+        } else if let Some(err) = t.error.as_deref() {
+            err
+        } else if !t.filter.query.is_empty() || s.tag.is_some() {
+            "Нет совпадений"
+        } else {
+            "Папка пуста"
+        };
+        line(
+            ui,
+            rect(files.left() + 18., files.top() + 24., w - 34., 30.),
+            text,
+            14.,
+            if t.error.is_some() { RED } else { MUTED },
+            false,
         );
-        if let Some(m) = marks {
-            ui.colored_label(BLUE, format!("Отличий  {}", m.summary.total()));
+        return None;
+    }
+    let mut body = child(ui, files, "scroll");
+    let mut scroll = ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .id_salt(("list", gallery));
+    if std::mem::take(&mut t.reset_scroll) {
+        scroll = scroll.vertical_scroll_offset(0.);
+    }
+    let mut open = None;
+    scroll.show_rows(&mut body, rh, total.div_ceil(columns), |ui, range| {
+        for row in range {
+            let (rr, _) = ui.allocate_exact_size(vec2(w, rh), Sense::hover());
+            for col in 0..columns {
+                let index = row * columns + col;
+                if index >= total {
+                    break;
+                }
+                let pos = if s.tag.is_some() { ids[index] } else { index };
+                let i = t.rows[pos];
+                let area = rect(rr.left() + col as f32 * width, rr.top(), width, rh)
+                    .shrink2(if gallery { vec2(4., 4.) } else { vec2(4., 0.) });
+                let resp = ui.interact(area, ui.id().with(("entry", i)), Sense::click());
+                if resp.clicked() || resp.double_clicked() {
+                    let m = ui.input(|s| s.modifiers);
+                    t.select(pos, m.command, m.shift && s.tag.is_none());
+                    if resp.double_clicked() {
+                        open = Some(i);
+                    }
+                }
+                let e = &t.all[i];
+                let sel = t.selected.contains(&i);
+                if sel || resp.hovered() {
+                    fill(ui, area, if sel { rgb(0x262528) } else { HOVER }, 5);
+                }
+                if sel {
+                    stroke(ui, area, rgb(0x95769c), 5);
+                }
+                let x = area.left();
+                let y = area.top();
+                let tag = s.tags.get(&t.path.join(e.name.as_ref())).copied();
+                if let Some(id) = tag {
+                    ui.painter()
+                        .circle_filled(area.right_top() + vec2(-8., 8.), 3., TAGS[id].1);
+                }
+                if gallery {
+                    let img = rect(x + 10., y + 5., area.width() - 20., area.height() - 59.);
+                    if let Some(photo) = s.cache.get(&ctx, &t.path, e) {
+                        thumb(ui, img, photo);
+                    } else {
+                        file_icon(ui, img, e, true);
+                    }
+                    let label = rect(x + 6., area.bottom() - 42., area.width() - 12., 29.);
+                    let length = ui
+                        .painter()
+                        .layout_no_wrap(e.name.to_string(), face(12.5, false), TEXT)
+                        .size()
+                        .x
+                        .min(label.width());
+                    line(
+                        ui,
+                        Rect::from_center_size(label.center(), vec2(length + 1., label.height())),
+                        e.shown(),
+                        12.5,
+                        TEXT,
+                        false,
+                    );
+                } else {
+                    file_icon(ui, rect(x + 9., y, 23., rh), e, false);
+                    line(
+                        ui,
+                        rect(x + 37., y, name - 45., rh),
+                        e.shown(),
+                        14.,
+                        if e.is_symlink() { MUTED } else { TEXT },
+                        false,
+                    );
+                    let mut a = x + name + 11.;
+                    if date > 0. {
+                        if let Some(mark) = marks.and_then(|m| m.get(&e.name)) {
+                            let (word, c) = diff(mark);
+                            line(ui, rect(a, y, date - 10., rh), word, 13., c, false);
+                        } else {
+                            line(
+                                ui,
+                                rect(a, y, date - 10., rh),
+                                format::datetime_full(e.modified_ms),
+                                13.,
+                                SUB,
+                                false,
+                            );
+                        }
+                        a += date;
+                    }
+                    if ty > 0. {
+                        line(ui, rect(a, y, ty - 10., rh), kind(e), 13., SUB, false);
+                        a += ty;
+                    }
+                    if size > 0. {
+                        if e.is_dir() {
+                            let path = t.path.join(e.name.as_ref());
+                            let label = s
+                                .values
+                                .get(&path)
+                                .map(String::as_str)
+                                .unwrap_or("Вычислить");
+                            let b = rect(a - 7., y, 83., rh);
+                            let click = ui.interact(b, ui.id().with(("size", i)), Sense::click());
+                            line(
+                                ui,
+                                b,
+                                label,
+                                12.5,
+                                if click.hovered() { LILAC } else { MUTED },
+                                false,
+                            );
+                            if click.clicked() && s.calc.is_none() {
+                                let p = path.clone();
+                                s.calc =
+                                    Some((path, model::run(&ctx, move || media::folder_size(&p))));
+                            }
+                        } else {
+                            line(
+                                ui,
+                                rect(a - 7., y, 87., rh),
+                                format::size(e.size),
+                                13.,
+                                SUB,
+                                false,
+                            );
+                        }
+                    }
+                }
+                resp.on_hover_text(e.shown());
+            }
         }
     });
     open
-}
-
-pub struct Event {
-    pub activate: bool,
-    pub document: Option<PathBuf>,
-}
-pub fn pane(
-    ui: &mut Ui,
-    pane: &mut Pane,
-    active: bool,
-    drives: &[PathBuf],
-    marks: Option<&Marks>,
-    focus: Option<&str>,
-) -> Event {
-    let mut event = Event {
-        activate: false,
-        document: None,
-    };
-    let ctx = ui.ctx().clone();
-    let box_area = Frame::new()
-        .fill(WHITE)
-        .stroke(Stroke::new(1_f32, if active { BLUE } else { LINE }))
-        .corner_radius(9)
-        .inner_margin(10)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(pane.tabs.len() < 8, Button::new("+"))
-                    .on_hover_text("Новая вкладка   Ctrl+T")
-                    .clicked()
-                {
-                    pane.add(&ctx);
-                }
-                ScrollArea::horizontal()
-                    .id_salt("tabs")
-                    .max_height(35.)
-                    .show(ui, |ui| {
-                        let mut close = None;
-                        for (i, t) in pane.tabs.iter().enumerate() {
-                            let current = pane.index == i;
-                            let label = t.title();
-                            let mut short = label.chars().take(22).collect::<String>();
-                            if short.len() < label.len() {
-                                short.push('…');
-                            }
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new(short)
-                                            .color(if current { BLUE } else { MUTED })
-                                            .strong(),
-                                    )
-                                    .fill(if current {
-                                        PALE
-                                    } else {
-                                        BG
-                                    }),
-                                )
-                                .on_hover_text(t.path.display().to_string())
-                                .clicked()
-                            {
-                                pane.index = i;
-                            }
-                            if pane.tabs.len() > 1
-                                && ui
-                                    .small_button("×")
-                                    .on_hover_text("Закрыть вкладку")
-                                    .clicked()
-                            {
-                                close = Some(i);
-                            }
-                        }
-                        if let Some(i) = close {
-                            pane.close(i);
-                        }
-                    });
-            });
-            let tab = pane.tab();
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.;
-                for (prev, arrow, tip) in [(true, "←", "Назад"), (false, "→", "Вперёд")]
-                {
-                    let enabled = if prev {
-                        !tab.back.is_empty()
-                    } else {
-                        !tab.forward.is_empty()
-                    };
-                    if ui
-                        .add_enabled(enabled, Button::new(arrow))
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
-                        tab.travel(&ctx, prev);
-                    }
-                }
-                if ui
-                    .add_enabled(tab.path.parent().is_some(), Button::new("↑"))
-                    .on_hover_text("На уровень выше")
-                    .clicked()
-                    && let Some(p) = tab.path.parent()
-                {
-                    tab.navigate(&ctx, p.to_owned());
-                }
-                let drive = tab
-                    .path
-                    .display()
-                    .to_string()
-                    .chars()
-                    .take(2)
-                    .collect::<String>();
-                ComboBox::from_id_salt("drive")
-                    .width(52.)
-                    .selected_text(drive)
-                    .show_ui(ui, |ui| {
-                        for d in drives {
-                            if ui
-                                .selectable_label(tab.path.starts_with(d), d.display().to_string())
-                                .clicked()
-                            {
-                                tab.navigate(&ctx, d.clone());
-                                event.activate = true;
-                            }
-                        }
-                    });
-                let address = ui.add_sized(
-                    [ui.available_width(), 30.],
-                    TextEdit::singleline(&mut tab.address)
-                        .margin(vec2(7., 6.))
-                        .clip_text(true),
-                );
-                if focus == Some("path") {
-                    address.request_focus();
-                }
-                if address.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    tab.navigate(&ctx, PathBuf::from(tab.address.trim().trim_matches('"')));
-                }
-            });
-            ui.horizontal(|ui| {
-                let field = ui.add_sized(
-                    [ui.available_width() - 36., 30.],
-                    TextEdit::singleline(&mut tab.filter.query)
-                        .hint_text("Фильтр по имени, *.pdf или ext:jpg,png")
-                        .margin(vec2(7., 6.)),
-                );
-                if focus == Some("filter") {
-                    field.request_focus();
-                }
-                let clear = ui
-                    .add_enabled(!tab.filter.query.is_empty(), Button::new("×"))
-                    .on_hover_text("Сбросить фильтр")
-                    .clicked();
-                if clear {
-                    tab.filter.query.clear();
-                }
-                if clear || field.changed() {
-                    tab.rebuild();
-                }
-            });
-            if let Some(i) = table(ui, tab, marks) {
-                let path = tab.path.join(tab.all[i].name.as_ref());
-                if tab.all[i].is_dir() {
-                    tab.navigate(&ctx, path);
-                } else {
-                    event.document = Some(path);
-                }
-            }
-        });
-    event.activate |= ui.input(|s| {
-        s.pointer.any_pressed()
-            && s.pointer
-                .interact_pos()
-                .is_some_and(|p| box_area.response.rect.contains(p))
-    });
-    event
 }
