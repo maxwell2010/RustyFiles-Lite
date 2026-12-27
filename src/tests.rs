@@ -375,6 +375,18 @@ fn right_click_selection_and_menu_commands() {
         frame(desk, vec![]);
     };
     use PointerButton::{Primary, Secondary};
+    desk.shell.windows_menu = true;
+    click(&mut desk, 360., 180., Secondary);
+    assert_eq!(
+        desk.shell.native_request.take(),
+        Some((pos2(360., 180.), false))
+    );
+    assert!(desk.shell.menu.is_none());
+    assert_eq!(desk.panes[0].current().names(), ["alpha.txt"]);
+    click(&mut desk, 365., 440., Secondary);
+    assert!(desk.shell.native_request.take().is_some());
+    assert!(desk.panes[0].current().selected.is_empty());
+    desk.shell.windows_menu = false;
     let tab = desk.panes[0].tab();
     tab.select(0, false, false);
     tab.select(1, true, false);

@@ -228,10 +228,21 @@ enum FileCommand {
     Hidden,
 }
 
+type Running = (
+    Receiver<windows::core::Result<crate::native_menu::Action>>,
+    PathBuf,
+    Vec<String>,
+);
 type Output<T> = Receiver<Result<T, String>>;
 #[derive(Default)]
 pub struct Shell {
     pub menu: Option<Pos2>,
+    pub windows_menu: bool,
+    pub native_available: bool,
+    pub loader: Option<crate::native_menu::Loader>,
+    pub session: Option<crate::native_menu::Session>,
+    pub running: Option<Running>,
+    pub native_request: Option<(Pos2, bool)>,
     pub split: bool,
     pub gallery: bool,
     pub details: bool,
@@ -344,6 +355,89 @@ fn surface(ui: &Ui, r: Rect, settings: bool) {
     ui.painter().add(mesh);
 }
 
+fn menu_glyph(name: &str, nested: bool) -> u32 {
+    let s = name.to_lowercase();
+    if s.contains("zip") || s.contains("архив") {
+        0xf012
+    } else if s.contains("помощ") || s.contains("open with") {
+        0xe8e5
+    } else if s.contains("печать") || s == "print" {
+        0xe749
+    } else if s.contains("copilot") {
+        0xe99a
+    } else if s.contains("paint") || s.contains("изменить") || s.contains("edit") {
+        0xe70f
+    } else if s.contains("копир") || s == "copy" {
+        0xe8c8
+    } else if s.contains("свойств") || s == "properties" {
+        0xe946
+    } else if s.contains("удал") || s == "delete" {
+        0xe74d
+    } else if s.contains("терминал") || s.contains("bash") {
+        0xe756
+    } else if s.contains("открыть") || s == "open" {
+        0xe8e5
+    } else if nested {
+        0xe8b7
+    } else {
+        0xe71d
+    }
+}
+fn menu_row(
+    ui: &mut Ui,
+    w: f32,
+    glyph: u32,
+    text: &str,
+    enabled: bool,
+    nested: bool,
+    checked: bool,
+) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 32.), Sense::click());
+    if resp.hovered() && enabled {
+        fill(ui, r, rgb(0x353239), 5);
+    }
+    icon(
+        ui,
+        rect(r.left() + 6., r.top(), 24., 32.),
+        if checked { 0xe73e } else { glyph },
+        if enabled { LILAC } else { MUTED },
+        15.,
+    );
+    let label = rect(
+        r.left() + 35.,
+        r.top(),
+        w - if nested { 62. } else { 42. },
+        32.,
+    );
+    line(
+        ui,
+        label,
+        text,
+        13.8,
+        if enabled { TEXT } else { MUTED },
+        false,
+    );
+    if nested {
+        icon(
+            ui,
+            rect(r.right() - 23., r.top(), 20., 32.),
+            0xe76c,
+            SUB,
+            11.,
+        );
+    }
+    let clicked = resp.clicked();
+    if ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), face(13.8, false), TEXT)
+        .size()
+        .x
+        > label.width()
+    {
+        resp.on_hover_text(text);
+    }
+    enabled && clicked
+}
 fn file_icon(ui: &Ui, r: Rect, e: &Entry, big: bool) {
     let (id, col) = if e.is_dir() {
         (0xe8d5, rgb(0xffcf67))
@@ -855,7 +949,7 @@ impl Desk {
         );
         self.failed = false;
     }
-    fn paste(&mut self) {
+    pub(crate) fn paste(&mut self) {
         if self.working.is_some() || self.pending.is_some() {
             return;
         }
@@ -890,6 +984,268 @@ impl Desk {
         self.failed = false;
     }
 
+    fn themed_menu(
+        &mut self,
+        ui: &mut Ui,
+        pos: Pos2,
+        count: usize,
+        folder: bool,
+    ) -> Option<FileCommand> {
+        use FileCommand::*;
+        let session = self.shell.session.as_mut()?;
+        session.poll();
+        let ctx = ui.ctx().clone();
+        let mut open = true;
+        let mut choice = None;
+        let mut invoke = None;
+        let mut navigate = None;
+        let height = (ctx.screen_rect().height() - 28.).min(557.);
+        let width = 369.;
+        let anchor = pos
+            .min(ctx.screen_rect().max - vec2(width + 22., height + 16.))
+            .max(pos2(6., 6.));
+        let frame = Frame::popup(ui.style())
+            .fill(rgb(0x1b1a1e))
+            .stroke(Stroke::new(1_f32, rgb(0x46434b)))
+            .corner_radius(10)
+            .inner_margin(6);
+        Popup::new(Id::new("shell-actions"), ctx.clone(), anchor, ui.layer_id())
+            .kind(PopupKind::Menu)
+            .open_bool(&mut open)
+            .close_behavior(if ctx.input(|i| i.pointer.secondary_clicked()) {
+                PopupCloseBehavior::IgnoreClicks
+            } else {
+                PopupCloseBehavior::CloseOnClickOutside
+            })
+            .frame(frame)
+            .width(width + 12.)
+            .show(|ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing = vec2(0., 0.);
+                let mut used = 0.;
+                let nested = session.page.as_ref().is_some_and(|p| !p.title.is_empty());
+                if !nested {
+                    let actions = if count > 0 {
+                        vec![
+                            (Cut, 0xe8c6, "Вырезать в Lite   Ctrl+X", true),
+                            (Copy, 0xe8c8, "Копировать в Lite   Ctrl+C", true),
+                            (PathText, 0xe72d, "Копировать путь", true),
+                            (Rename, 0xe8ac, "Переименовать   F2", count == 1),
+                            (Tag, 0xe8ec, "Метка", true),
+                            (Info, 0xe946, "Свойства в Lite", count == 1),
+                            (Trash, 0xe74d, "В корзину   Del", true),
+                        ]
+                    } else {
+                        vec![
+                            (New, 0xe8f4, "Новая папка   F7", true),
+                            (
+                                Paste,
+                                0xe77f,
+                                "Вставить из Lite   Ctrl+V",
+                                self.shell.clipboard.is_some(),
+                            ),
+                            (PathText, 0xe72d, "Копировать путь", true),
+                            (Refresh, 0xe72c, "Обновить   F5", true),
+                            (View, 0xf0e2, "Список / галерея", true),
+                            (Hidden, 0xe7b3, "Скрытые файлы", true),
+                        ]
+                    };
+                    let (strip, _) = ui.allocate_exact_size(vec2(width, 42.), Sense::hover());
+                    let step = width / actions.len() as f32;
+                    for (i, (cmd, glyph, tip, enabled)) in actions.into_iter().enumerate() {
+                        let rect = rect(
+                            strip.left() + step * i as f32 + 3.,
+                            strip.top() + 2.,
+                            step - 6.,
+                            36.,
+                        );
+                        let r = hit(ui, rect);
+                        if r.hovered() && enabled {
+                            fill(ui, rect, rgb(0x353239), 6);
+                        }
+                        icon(
+                            ui,
+                            rect,
+                            glyph,
+                            if !enabled {
+                                MUTED
+                            } else if cmd == Trash {
+                                RED
+                            } else {
+                                LILAC
+                            },
+                            17.,
+                        );
+                        if r.on_hover_text(tip).clicked() && enabled {
+                            choice = Some(cmd);
+                        }
+                    }
+                    used += 42.;
+                    if folder {
+                        if menu_row(ui, width, 0xe8b7, "Открыть здесь", true, false, false)
+                        {
+                            choice = Some(Open);
+                        }
+                        if menu_row(
+                            ui,
+                            width,
+                            0xe8f9,
+                            "В новой вкладке",
+                            self.panes[self.active].tabs.len() < 8,
+                            false,
+                            false,
+                        ) {
+                            choice = Some(NewTab);
+                        }
+                        used += 64.;
+                    }
+                }
+                let (header, _) = ui.allocate_exact_size(vec2(width, 30.), Sense::hover());
+                fill(ui, rect(header.left(), header.top(), width, 1.), LINE, 0);
+                if let Some(page) = &session.page
+                    && nested
+                {
+                    let back = hit(ui, header);
+                    if back.hovered() {
+                        fill(ui, header, HOVER, 4);
+                    }
+                    icon(
+                        ui,
+                        rect(header.left() + 6., header.top(), 24., 30.),
+                        0xe72b,
+                        LILAC,
+                        14.,
+                    );
+                    line(
+                        ui,
+                        rect(header.left() + 36., header.top(), width - 45., 30.),
+                        &page.title,
+                        13.,
+                        TEXT,
+                        true,
+                    );
+                    if back.clicked() && !session.loading {
+                        navigate = Some(None);
+                    }
+                } else {
+                    line(
+                        ui,
+                        rect(header.left() + 10., header.top(), width - 15., 30.),
+                        "Команды Windows",
+                        12.,
+                        MUTED,
+                        true,
+                    );
+                }
+                let available = if session.loading && session.page.is_none() {
+                    48.
+                } else {
+                    (height - used - 65.).min(session.page.as_ref().map_or(48., |p| {
+                        p.entries
+                            .iter()
+                            .map(|i| if i.separator { 39. } else { 32. })
+                            .sum::<f32>()
+                            .max(48.)
+                    }))
+                };
+                let mut rows = child(
+                    ui,
+                    Rect::from_min_size(ui.next_widget_position(), vec2(width, available)),
+                    ("extension-list", session.generation),
+                );
+                if session.loading {
+                    rows.horizontal(|ui| {
+                        ui.add_space(10.);
+                        ui.add(Spinner::new().size(15.).color(LILAC));
+                        ui.add_space(9.);
+                        ui.label(RichText::new("Загрузка команд программ…").color(SUB));
+                    });
+                } else if let Some(page) = &session.page
+                    && !page.entries.is_empty()
+                {
+                    ScrollArea::vertical()
+                        .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        .auto_shrink([false, false])
+                        .show(&mut rows, |ui| {
+                            for (i, item) in page.entries.iter().enumerate() {
+                                if item.separator {
+                                    let (sep, _) =
+                                        ui.allocate_exact_size(vec2(width, 7.), Sense::hover());
+                                    fill(
+                                        ui,
+                                        rect(sep.left() + 4., sep.top() + 3., width - 12., 1.),
+                                        LINE,
+                                        0,
+                                    );
+                                }
+                                let glyph = menu_glyph(&item.label, item.nested);
+                                if menu_row(
+                                    ui,
+                                    width - 7.,
+                                    glyph,
+                                    &item.label,
+                                    item.enabled,
+                                    item.nested,
+                                    item.checked,
+                                ) {
+                                    if item.nested {
+                                        navigate = Some(Some(i))
+                                    } else {
+                                        invoke = Some(i)
+                                    }
+                                }
+                            }
+                        });
+                } else {
+                    rows.label(RichText::new("Используйте классическое меню Windows.").color(SUB));
+                }
+                ui.allocate_space(vec2(width, available));
+                let (footer, resp) = ui.allocate_exact_size(vec2(width, 35.), Sense::click());
+                fill(ui, rect(footer.left(), footer.top(), width, 1.), LINE, 0);
+                if resp.hovered() {
+                    fill(ui, footer, HOVER, 6);
+                }
+                icon(
+                    ui,
+                    rect(footer.left() + 6., footer.top(), 24., 35.),
+                    0xe712,
+                    LILAC,
+                    16.,
+                );
+                line(
+                    ui,
+                    rect(footer.left() + 36., footer.top(), 220., 35.),
+                    "Классическое меню Windows",
+                    13.5,
+                    TEXT,
+                    false,
+                );
+                ui.painter().text(
+                    footer.right_center() - vec2(9., 0.),
+                    Align2::RIGHT_CENTER,
+                    "Shift + ПКМ",
+                    face(12., false),
+                    MUTED,
+                );
+                if resp.clicked() {
+                    self.shell.native_request = Some((pos, true));
+                }
+            });
+        if let Some(target) = navigate {
+            session.browse(target);
+        }
+        if let Some(i) = invoke {
+            let t = self.panes[self.active].current();
+            self.shell.running = Some((session.invoke(i), t.path.clone(), t.names()));
+            self.status = "Выполняется команда Windows…".into();
+            self.failed = false;
+        }
+        if !open || choice.is_some() || invoke.is_some() || self.shell.native_request.is_some() {
+            self.shell.menu = None;
+            self.shell.session = None;
+        }
+        choice
+    }
     fn file_menu(&mut self, ui: &mut Ui) {
         let Some(pos) = self.shell.menu else { return };
         if self.pending.is_some()
@@ -898,149 +1254,157 @@ impl Desk {
             || self.working.is_some()
         {
             self.shell.menu = None;
+            self.shell.session = None;
             return;
         }
         let ctx = ui.ctx().clone();
         let tab = self.panes[self.active].current();
         let count = tab.selected.len();
         let folder = count == 1 && tab.all[*tab.selected.first().unwrap()].is_dir();
-        let mut open = true;
-        let mut choice = None;
         use FileCommand::*;
-        let frame = Frame::popup(ui.style())
-            .fill(rgb(0x1d1c20))
-            .stroke(Stroke::new(1_f32, rgb(0x414044)))
-            .corner_radius(9)
-            .inner_margin(5);
-        Popup::new(
-            Id::new(("file-actions", count > 0, folder)),
-            ctx.clone(),
-            pos,
-            ui.layer_id(),
-        )
-        .kind(PopupKind::Menu)
-        .close_behavior(
-            if ctx.input(|i| i.pointer.secondary_clicked())
-                && ctx.pointer_interact_pos() == Some(pos)
-            {
-                PopupCloseBehavior::IgnoreClicks
-            } else {
-                PopupCloseBehavior::CloseOnClick
-            },
-        )
-        .open_bool(&mut open)
-        .frame(frame)
-        .width(249.)
-        .show(|ui| {
-            ui.set_width(239.);
-            ui.spacing_mut().item_spacing = vec2(0., 1.);
-            let mut row =
-                |ui: &mut Ui, cmd: FileCommand, code, text: &str, key: &str, enabled: bool| {
-                    let (r, resp) = ui.allocate_exact_size(vec2(239., 31.), Sense::click());
-                    if resp.hovered() && enabled {
-                        fill(ui, r, rgb(0x343238), 5);
-                    }
-                    let tint = if !enabled {
-                        rgb(0x79777d)
-                    } else if cmd == Trash {
-                        RED
-                    } else {
-                        TEXT
+        let choice = if self.shell.session.is_some() {
+            self.themed_menu(ui, pos, count, folder)
+        } else {
+            let mut open = true;
+            let mut choice = None;
+
+            let frame = Frame::popup(ui.style())
+                .fill(rgb(0x1d1c20))
+                .stroke(Stroke::new(1_f32, rgb(0x414044)))
+                .corner_radius(9)
+                .inner_margin(5);
+            Popup::new(
+                Id::new(("file-actions", count > 0, folder)),
+                ctx.clone(),
+                pos,
+                ui.layer_id(),
+            )
+            .kind(PopupKind::Menu)
+            .close_behavior(
+                if ctx.input(|i| i.pointer.secondary_clicked())
+                    && ctx.pointer_interact_pos() == Some(pos)
+                {
+                    PopupCloseBehavior::IgnoreClicks
+                } else {
+                    PopupCloseBehavior::CloseOnClick
+                },
+            )
+            .open_bool(&mut open)
+            .frame(frame)
+            .width(249.)
+            .show(|ui| {
+                ui.set_width(239.);
+                ui.spacing_mut().item_spacing = vec2(0., 1.);
+                let mut row =
+                    |ui: &mut Ui, cmd: FileCommand, code, text: &str, key: &str, enabled: bool| {
+                        let (r, resp) = ui.allocate_exact_size(vec2(239., 31.), Sense::click());
+                        if resp.hovered() && enabled {
+                            fill(ui, r, rgb(0x343238), 5);
+                        }
+                        let tint = if !enabled {
+                            rgb(0x79777d)
+                        } else if cmd == Trash {
+                            RED
+                        } else {
+                            TEXT
+                        };
+                        icon(
+                            ui,
+                            rect(r.left() + 6., r.top(), 24., 31.),
+                            code,
+                            if tint == TEXT { LILAC } else { tint },
+                            15.,
+                        );
+                        line(
+                            ui,
+                            rect(
+                                r.left() + 36.,
+                                r.top(),
+                                if key.is_empty() { 197. } else { 145. },
+                                31.,
+                            ),
+                            text,
+                            14.,
+                            tint,
+                            false,
+                        );
+                        ui.painter().text(
+                            r.right_center() - vec2(10., 0.),
+                            Align2::RIGHT_CENTER,
+                            key,
+                            face(12., false),
+                            MUTED,
+                        );
+                        if enabled && resp.clicked() {
+                            choice = Some(cmd);
+                        }
                     };
-                    icon(
-                        ui,
-                        rect(r.left() + 6., r.top(), 24., 31.),
-                        code,
-                        if tint == TEXT { LILAC } else { tint },
-                        15.,
-                    );
-                    line(
-                        ui,
-                        rect(
-                            r.left() + 36.,
-                            r.top(),
-                            if key.is_empty() { 197. } else { 145. },
-                            31.,
-                        ),
-                        text,
-                        14.,
-                        tint,
-                        false,
-                    );
-                    ui.painter().text(
-                        r.right_center() - vec2(10., 0.),
-                        Align2::RIGHT_CENTER,
-                        key,
-                        face(12., false),
-                        MUTED,
-                    );
-                    if enabled && resp.clicked() {
-                        choice = Some(cmd);
+                if count > 0 {
+                    row(ui, Open, 0xe8e5, "Открыть", "", count == 1);
+                    if folder {
+                        row(
+                            ui,
+                            NewTab,
+                            0xe8f9,
+                            "В новой вкладке",
+                            "",
+                            self.panes[self.active].tabs.len() < 8,
+                        );
                     }
-                };
-            if count > 0 {
-                row(ui, Open, 0xe8e5, "Открыть", "", count == 1);
-                if folder {
+                    ui.separator();
+                    row(ui, Cut, 0xe8c6, "Вырезать", "Ctrl+X", true);
+                    row(ui, Copy, 0xe8c8, "Копировать", "Ctrl+C", true);
+                    row(ui, PathText, 0xe72d, "Копировать путь", "", true);
+                    row(ui, Rename, 0xe8ac, "Переименовать", "F2", count == 1);
+                    row(ui, Tag, 0xe8ec, "Назначить метку", "", true);
+                    ui.separator();
+                    row(ui, Info, 0xe946, "Свойства", "", count == 1);
+                    row(ui, Trash, 0xe74d, "В корзину", "Del", true);
+                } else {
+                    row(ui, New, 0xe8f4, "Новая папка", "F7", tab.ready());
                     row(
                         ui,
-                        NewTab,
-                        0xe8f9,
-                        "В новой вкладке",
+                        Paste,
+                        0xe77f,
+                        "Вставить",
+                        "Ctrl+V",
+                        tab.ready() && self.shell.clipboard.is_some(),
+                    );
+                    row(ui, PathText, 0xe72d, "Копировать путь", "", true);
+                    ui.separator();
+                    row(ui, Refresh, 0xe72c, "Обновить", "F5", true);
+                    row(
+                        ui,
+                        View,
+                        0xf0e2,
+                        if self.shell.gallery {
+                            "Показать списком"
+                        } else {
+                            "Показать галерею"
+                        },
                         "",
-                        self.panes[self.active].tabs.len() < 8,
+                        true,
+                    );
+                    row(
+                        ui,
+                        Hidden,
+                        0xe7b3,
+                        if self.hidden {
+                            "Скрыть скрытые файлы"
+                        } else {
+                            "Показать скрытые"
+                        },
+                        "",
+                        true,
                     );
                 }
-                ui.separator();
-                row(ui, Cut, 0xe8c6, "Вырезать", "Ctrl+X", true);
-                row(ui, Copy, 0xe8c8, "Копировать", "Ctrl+C", true);
-                row(ui, PathText, 0xe72d, "Копировать путь", "", true);
-                row(ui, Rename, 0xe8ac, "Переименовать", "F2", count == 1);
-                row(ui, Tag, 0xe8ec, "Назначить метку", "", true);
-                ui.separator();
-                row(ui, Info, 0xe946, "Свойства", "", count == 1);
-                row(ui, Trash, 0xe74d, "В корзину", "Del", true);
-            } else {
-                row(ui, New, 0xe8f4, "Новая папка", "F7", tab.ready());
-                row(
-                    ui,
-                    Paste,
-                    0xe77f,
-                    "Вставить",
-                    "Ctrl+V",
-                    tab.ready() && self.shell.clipboard.is_some(),
-                );
-                row(ui, PathText, 0xe72d, "Копировать путь", "", true);
-                ui.separator();
-                row(ui, Refresh, 0xe72c, "Обновить", "F5", true);
-                row(
-                    ui,
-                    View,
-                    0xf0e2,
-                    if self.shell.gallery {
-                        "Показать списком"
-                    } else {
-                        "Показать галерею"
-                    },
-                    "",
-                    true,
-                );
-                row(
-                    ui,
-                    Hidden,
-                    0xe7b3,
-                    if self.hidden {
-                        "Скрыть скрытые файлы"
-                    } else {
-                        "Показать скрытые"
-                    },
-                    "",
-                    true,
-                );
+            });
+            if !open || choice.is_some() {
+                self.shell.menu = None;
             }
-        });
-        if !open || choice.is_some() {
-            self.shell.menu = None;
-        }
+            choice
+        };
+        let tab = self.panes[self.active].current();
         let Some(cmd) = choice else { return };
         match cmd {
             Open | NewTab => {
@@ -1471,6 +1835,14 @@ impl Desk {
                 ui.checkbox(&mut self.shell.auto_gallery, "Галерея для папок с фото");
                 ui.add(Slider::new(&mut self.shell.tile, 125.0..=255.).text("Размер плитки"));
             });
+            ui.add_enabled(
+                self.shell.native_available,
+                Checkbox::new(
+                    &mut self.shell.windows_menu,
+                    "Контекстное меню Windows с расширениями программ",
+                ),
+            );
+            ui.label(RichText::new("Shift + ПКМ открывает классическое меню Windows. Alt + ПКМ открывает меню Lite без расширений.").color(SUB));
             if self.failed {
                 ui.colored_label(RED, &self.status);
             }
@@ -1722,6 +2094,9 @@ impl Desk {
                 stroke(ui, main, LINE, 7);
                 stroke(ui, bounds, rgb(0x39383e), 7);
                 window_edges(ctx, bounds);
+                if self.pending.is_some() || self.shell.show_tags || self.working.is_some() {
+                    self.shell.native_request = None;
+                }
                 self.file_menu(ui);
             });
         if self.shell.show_tags {
@@ -1846,7 +2221,14 @@ fn listing(
             None
         };
     if let Some(pos) = menu_point {
-        s.menu = Some(pos);
+        let keys = ctx.input(|i| i.modifiers);
+        s.session = None;
+        if s.windows_menu && !keys.alt && t.ready() && s.running.is_none() {
+            s.menu = None;
+            s.native_request = Some((pos, keys.shift));
+        } else {
+            s.menu = Some(pos);
+        }
     }
     let mut on_entry = false;
     let ids: Vec<usize> = if let Some(tag) = s.tag {

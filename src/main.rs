@@ -2,6 +2,7 @@
 mod files;
 mod media;
 mod model;
+mod native_menu;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -15,6 +16,8 @@ use std::sync::mpsc::Receiver;
 use view::*;
 
 fn main() -> eframe::Result {
+    let apartment = native_menu::Apartment::start().ok();
+    let windows_menu = apartment.is_some();
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([1264., 795.])
@@ -26,7 +29,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "RustyFiles Lite",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             style(&cc.egui_ctx);
             rf_core::format::set_units(rf_core::format::units_for("ru"));
             let mut args = std::env::args_os().skip(1).map(PathBuf::from);
@@ -44,6 +47,9 @@ fn main() -> eframe::Result {
             };
             let mut desk = Desk::new(&cc.egui_ctx, left, right);
             desk.shell.split = split;
+            desk.shell.loader = native_menu::Loader::start();
+            desk.shell.native_available = windows_menu;
+            desk.shell.windows_menu = windows_menu;
             Ok(Box::new(desk))
         }),
     )
@@ -362,7 +368,97 @@ impl Desk {
     }
 }
 impl eframe::App for Desk {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         self.draw(ctx);
+        let completed = self
+            .shell
+            .running
+            .as_ref()
+            .and_then(|(rx, _, _)| match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(
+                    windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL),
+                )),
+                _ => None,
+            });
+        if let Some(result) = completed {
+            let (_, dir, names) = self.shell.running.take().unwrap();
+            let t = self.panes[self.active].current();
+            if matches!(
+                result,
+                Ok(native_menu::Action::Recycle | native_menu::Action::Rename)
+            ) && (dir != t.path || names != t.names())
+            {
+                self.status = "Выделение изменилось. Повторите команду.".into();
+                self.failed = true;
+            } else {
+                self.menu_result(ctx, None, result);
+            }
+        }
+        if let Some((pos, extended)) = self.shell.native_request.take() {
+            let pane = &self.panes[self.active];
+            let t = pane.current();
+            let names = t.names();
+            let path = t.path.clone();
+            if !extended {
+                self.shell.session = self
+                    .shell
+                    .loader
+                    .as_ref()
+                    .and_then(|loader| loader.begin(ctx, frame, path, names));
+                self.shell.menu = Some(pos);
+            } else {
+                let result = native_menu::show(
+                    frame,
+                    &path,
+                    &names,
+                    true,
+                    pane.tabs.len() < 8,
+                    self.shell.clipboard.is_some(),
+                );
+                self.menu_result(ctx, Some(pos), result);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+impl Desk {
+    fn menu_result(
+        &mut self,
+        ctx: &Context,
+        pos: Option<Pos2>,
+        result: windows::core::Result<native_menu::Action>,
+    ) {
+        use native_menu::Action as ShellAction;
+        match result {
+            Ok(ShellAction::Cancel) => {}
+            Ok(ShellAction::Lite) => self.shell.menu = pos,
+            Ok(ShellAction::Tab) => {
+                let p = &mut self.panes[self.active];
+                let path = p.current().path.join(&p.current().names()[0]);
+                p.add(ctx);
+                p.tab().navigate(ctx, path);
+                self.shell.tag = None;
+            }
+            Ok(ShellAction::Recycle) => self.ask(Action::Recycle),
+            Ok(ShellAction::Rename) => self.ask(Action::Rename),
+            Ok(ShellAction::PasteLite) => self.paste(),
+            Ok(ShellAction::Refresh) => self.refresh(ctx),
+            Ok(ShellAction::Clipboard) => {
+                self.shell.clipboard = None;
+                self.failed = false;
+                self.status = "Буфер Windows. Вставить можно через системное меню папки.".into();
+            }
+            Ok(ShellAction::Done) => {
+                self.failed = false;
+                self.status = "Команда передана Windows. Обновить список можно клавишей F5.".into();
+            }
+            Err(err) => {
+                self.failed = true;
+                self.status = format!("Меню Windows недоступно или команда не выполнена ({err}).");
+                self.shell.menu = pos;
+            }
+        }
+        ctx.request_repaint();
     }
 }

@@ -4,12 +4,14 @@ resolver = "3"
 
 [package]
 name = "rustyfiles-lite"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = ["Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_System_Ole", "Win32_System_Com", "Win32_UI_Shell", "Win32_Foundation"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 sha2 = "0.10"
 tempfile = "3"

@@ -1870,14 +1870,16 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustyfiles-lite"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "image",
+ "raw-window-handle",
  "rf-core",
  "sha2",
  "tempfile",
  "trash",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
