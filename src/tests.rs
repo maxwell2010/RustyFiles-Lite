@@ -331,3 +331,86 @@ fn desktop_pointer_navigation() {
     click(&mut desk, 285., 22.);
     assert_eq!(desk.panes[0].tabs.len(), 2);
 }
+
+#[test]
+fn right_click_selection_and_menu_commands() {
+    use eframe::egui::*;
+    let t = Example::new();
+    for name in ["alpha.txt", "beta.txt", "single.txt"] {
+        fs::write(t.0.join("A").join(name), b"sample").unwrap();
+    }
+    let ctx = Context::default();
+    crate::view::style(&ctx);
+    let mut desk = crate::Desk::new(&ctx, t.0.join("A"), t.0.join("B"));
+    let frame = |desk: &mut crate::Desk, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1162., 720.))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| desk.draw(ctx));
+    };
+    for _ in 0..150 {
+        frame(&mut desk, vec![]);
+        if desk.panes.iter().all(|p| p.current().ready()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click = |desk: &mut crate::Desk, x, y, button| {
+        let pos = pos2(x, y);
+        frame(desk, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                desk,
+                vec![Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        frame(desk, vec![]);
+        frame(desk, vec![]);
+    };
+    use PointerButton::{Primary, Secondary};
+    let tab = desk.panes[0].tab();
+    tab.select(0, false, false);
+    tab.select(1, true, false);
+    click(&mut desk, 360., 180., Secondary);
+    assert!(desk.shell.menu.is_some());
+    assert_eq!(desk.panes[0].current().selected.len(), 2);
+    click(&mut desk, 425., 273., Primary);
+    assert_eq!(desk.shell.clipboard.as_ref().unwrap().2.len(), 2);
+    assert!(desk.shell.menu.is_none());
+    click(&mut desk, 360., 240., Secondary);
+    assert_eq!(desk.panes[0].current().names(), ["single.txt"]);
+    click(&mut desk, 300., 180., Secondary);
+    assert!(desk.shell.menu.is_some());
+    assert_eq!(desk.panes[0].current().names(), ["alpha.txt"]);
+    click(&mut desk, 365., 440., Primary);
+    assert_eq!(desk.pending.as_ref().unwrap().action, Action::Recycle);
+    assert!(t.0.join("A/alpha.txt").exists());
+    desk.pending = None;
+    frame(&mut desk, vec![]);
+    frame(&mut desk, vec![]);
+    desk.shell.gallery = true;
+    click(&mut desk, 260., 190., Secondary);
+    assert!(desk.shell.menu.is_some());
+    assert_eq!(desk.panes[0].current().names(), ["alpha.txt"]);
+    click(&mut desk, 600., 530., Secondary);
+    assert!(desk.shell.menu.is_some());
+    assert!(desk.panes[0].current().selected.is_empty());
+    click(&mut desk, 75., 25., Primary);
+    assert!(desk.shell.menu.is_none());
+    desk.shell.split = true;
+    desk.shell.gallery = false;
+    frame(&mut desk, vec![]);
+    click(&mut desk, 760., 250., Secondary);
+    assert_eq!(desk.active, 1);
+    assert!(desk.shell.menu.is_some());
+    click(&mut desk, 820., 272., Primary);
+    assert_eq!(desk.pending.as_ref().unwrap().action, Action::New);
+    assert_eq!(desk.pending.as_ref().unwrap().source, t.0.join("B"));
+}

@@ -210,9 +210,28 @@ fn child(ui: &mut Ui, r: Rect, id: impl std::hash::Hash) -> Ui {
     u
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileCommand {
+    Open,
+    NewTab,
+    Cut,
+    Copy,
+    PathText,
+    Rename,
+    Tag,
+    Info,
+    Trash,
+    New,
+    Paste,
+    Refresh,
+    View,
+    Hidden,
+}
+
 type Output<T> = Receiver<Result<T, String>>;
 #[derive(Default)]
 pub struct Shell {
+    pub menu: Option<Pos2>,
     pub split: bool,
     pub gallery: bool,
     pub details: bool,
@@ -855,6 +874,215 @@ impl Desk {
             self.first = true;
         }
     }
+    fn copy_path(&mut self, ctx: &Context) {
+        let n = self.panes[self.active].current().selected.len();
+        let tab = self.panes[self.active].current();
+        ctx.copy_text(if n == 0 {
+            tab.path.display().to_string()
+        } else {
+            tab.names()
+                .iter()
+                .map(|name| tab.path.join(name).display().to_string())
+                .collect::<Vec<_>>()
+                .join("\r\n")
+        });
+        self.status = "Путь скопирован".into();
+        self.failed = false;
+    }
+
+    fn file_menu(&mut self, ui: &mut Ui) {
+        let Some(pos) = self.shell.menu else { return };
+        if self.pending.is_some()
+            || self.shell.show_tags
+            || self.shell.settings
+            || self.working.is_some()
+        {
+            self.shell.menu = None;
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let tab = self.panes[self.active].current();
+        let count = tab.selected.len();
+        let folder = count == 1 && tab.all[*tab.selected.first().unwrap()].is_dir();
+        let mut open = true;
+        let mut choice = None;
+        use FileCommand::*;
+        let frame = Frame::popup(ui.style())
+            .fill(rgb(0x1d1c20))
+            .stroke(Stroke::new(1_f32, rgb(0x414044)))
+            .corner_radius(9)
+            .inner_margin(5);
+        Popup::new(
+            Id::new(("file-actions", count > 0, folder)),
+            ctx.clone(),
+            pos,
+            ui.layer_id(),
+        )
+        .kind(PopupKind::Menu)
+        .close_behavior(
+            if ctx.input(|i| i.pointer.secondary_clicked())
+                && ctx.pointer_interact_pos() == Some(pos)
+            {
+                PopupCloseBehavior::IgnoreClicks
+            } else {
+                PopupCloseBehavior::CloseOnClick
+            },
+        )
+        .open_bool(&mut open)
+        .frame(frame)
+        .width(249.)
+        .show(|ui| {
+            ui.set_width(239.);
+            ui.spacing_mut().item_spacing = vec2(0., 1.);
+            let mut row =
+                |ui: &mut Ui, cmd: FileCommand, code, text: &str, key: &str, enabled: bool| {
+                    let (r, resp) = ui.allocate_exact_size(vec2(239., 31.), Sense::click());
+                    if resp.hovered() && enabled {
+                        fill(ui, r, rgb(0x343238), 5);
+                    }
+                    let tint = if !enabled {
+                        rgb(0x79777d)
+                    } else if cmd == Trash {
+                        RED
+                    } else {
+                        TEXT
+                    };
+                    icon(
+                        ui,
+                        rect(r.left() + 6., r.top(), 24., 31.),
+                        code,
+                        if tint == TEXT { LILAC } else { tint },
+                        15.,
+                    );
+                    line(
+                        ui,
+                        rect(
+                            r.left() + 36.,
+                            r.top(),
+                            if key.is_empty() { 197. } else { 145. },
+                            31.,
+                        ),
+                        text,
+                        14.,
+                        tint,
+                        false,
+                    );
+                    ui.painter().text(
+                        r.right_center() - vec2(10., 0.),
+                        Align2::RIGHT_CENTER,
+                        key,
+                        face(12., false),
+                        MUTED,
+                    );
+                    if enabled && resp.clicked() {
+                        choice = Some(cmd);
+                    }
+                };
+            if count > 0 {
+                row(ui, Open, 0xe8e5, "Открыть", "", count == 1);
+                if folder {
+                    row(
+                        ui,
+                        NewTab,
+                        0xe8f9,
+                        "В новой вкладке",
+                        "",
+                        self.panes[self.active].tabs.len() < 8,
+                    );
+                }
+                ui.separator();
+                row(ui, Cut, 0xe8c6, "Вырезать", "Ctrl+X", true);
+                row(ui, Copy, 0xe8c8, "Копировать", "Ctrl+C", true);
+                row(ui, PathText, 0xe72d, "Копировать путь", "", true);
+                row(ui, Rename, 0xe8ac, "Переименовать", "F2", count == 1);
+                row(ui, Tag, 0xe8ec, "Назначить метку", "", true);
+                ui.separator();
+                row(ui, Info, 0xe946, "Свойства", "", count == 1);
+                row(ui, Trash, 0xe74d, "В корзину", "Del", true);
+            } else {
+                row(ui, New, 0xe8f4, "Новая папка", "F7", tab.ready());
+                row(
+                    ui,
+                    Paste,
+                    0xe77f,
+                    "Вставить",
+                    "Ctrl+V",
+                    tab.ready() && self.shell.clipboard.is_some(),
+                );
+                row(ui, PathText, 0xe72d, "Копировать путь", "", true);
+                ui.separator();
+                row(ui, Refresh, 0xe72c, "Обновить", "F5", true);
+                row(
+                    ui,
+                    View,
+                    0xf0e2,
+                    if self.shell.gallery {
+                        "Показать списком"
+                    } else {
+                        "Показать галерею"
+                    },
+                    "",
+                    true,
+                );
+                row(
+                    ui,
+                    Hidden,
+                    0xe7b3,
+                    if self.hidden {
+                        "Скрыть скрытые файлы"
+                    } else {
+                        "Показать скрытые"
+                    },
+                    "",
+                    true,
+                );
+            }
+        });
+        if !open || choice.is_some() {
+            self.shell.menu = None;
+        }
+        let Some(cmd) = choice else { return };
+        match cmd {
+            Open | NewTab => {
+                let idx = *tab.selected.first().unwrap();
+                let path = tab.path.join(tab.all[idx].name.as_ref());
+                if folder {
+                    let pane = &mut self.panes[self.active];
+                    if cmd == NewTab {
+                        pane.add(&ctx);
+                    }
+                    pane.tab().navigate(&ctx, path);
+                    self.shell.tag = None;
+                    self.status.clear();
+                } else if let Err(e) = files::open_document(&path) {
+                    self.failed = true;
+                    self.status = e.to_string();
+                }
+            }
+            Cut => self.keep(Action::Move),
+            Copy => self.keep(Action::Copy),
+            PathText => self.copy_path(&ctx),
+            Rename => self.ask(Action::Rename),
+            Tag => self.shell.show_tags = true,
+            Info => {
+                self.shell.details = true;
+                if ui.max_rect().width() < 1200. {
+                    self.shell.split = false;
+                    self.compare = false;
+                }
+            }
+            Trash => self.ask(Action::Recycle),
+            New => self.ask(Action::New),
+            Paste => self.paste(),
+            Refresh => self.refresh(&ctx),
+            View => {
+                self.shell.gallery = !self.shell.gallery;
+                self.panes[self.active].tab().reset_scroll = true;
+            }
+            Hidden => self.hidden = !self.hidden,
+        }
+    }
+
     fn tools(&mut self, ui: &mut Ui, r: Rect) {
         let ctx = ui.ctx().clone();
         fill(ui, r, rgb(0x111113), 6);
@@ -886,20 +1114,7 @@ impl Desk {
                     1 => self.keep(Action::Copy),
                     2 => self.paste(),
                     3 => self.ask(Action::Rename),
-                    4 => {
-                        let tab = self.panes[self.active].current();
-                        ctx.copy_text(if n == 0 {
-                            tab.path.display().to_string()
-                        } else {
-                            tab.names()
-                                .iter()
-                                .map(|name| tab.path.join(name).display().to_string())
-                                .collect::<Vec<_>>()
-                                .join("\r\n")
-                        });
-                        self.status = "Путь скопирован".into();
-                        self.failed = false;
-                    }
+                    4 => self.copy_path(&ctx),
                     5 => self.ask(Action::Recycle),
                     6 => self.shell.show_tags = true,
                     _ => self.shell.settings = true,
@@ -1324,7 +1539,7 @@ impl Desk {
         }
         let focus = if std::mem::take(&mut self.want_path) {
             Some("path")
-        } else if self.shell.show_tags || self.shell.settings {
+        } else if self.shell.show_tags || self.shell.settings || self.shell.menu.is_some() {
             None
         } else {
             self.keys(ctx)
@@ -1334,6 +1549,7 @@ impl Desk {
             && self.working.is_none()
             && !self.shell.settings
             && !self.shell.show_tags
+            && self.shell.menu.is_none()
         {
             for event in ctx.input(|i| i.events.clone()) {
                 match event {
@@ -1428,10 +1644,12 @@ impl Desk {
                             );
                             content.min.y += 28.;
                         }
-                        if ctx.input(|s| {
-                            s.pointer.any_pressed()
-                                && s.pointer.interact_pos().is_some_and(|p| area.contains(p))
-                        }) {
+                        if ui.rect_contains_pointer(area)
+                            && ctx.input(|s| {
+                                s.pointer.any_pressed()
+                                    && s.pointer.interact_pos().is_some_and(|p| area.contains(p))
+                            })
+                        {
                             self.active = n;
                         }
                         let mut body = child(ui, content, ("body", n, self.panes[n].index));
@@ -1504,6 +1722,7 @@ impl Desk {
                 stroke(ui, main, LINE, 7);
                 stroke(ui, bounds, rgb(0x39383e), 7);
                 window_edges(ctx, bounds);
+                self.file_menu(ui);
             });
         if self.shell.show_tags {
             let mut selected = None;
@@ -1620,6 +1839,16 @@ fn listing(
         fill(ui, rect(r.left(), r.top() + 31., r.width(), 1.), LINE, 0);
         files.min.y += 34.;
     }
+    let menu_point =
+        if ui.rect_contains_pointer(files) && ctx.input(|i| i.pointer.secondary_clicked()) {
+            ctx.pointer_interact_pos()
+        } else {
+            None
+        };
+    if let Some(pos) = menu_point {
+        s.menu = Some(pos);
+    }
+    let mut on_entry = false;
     let ids: Vec<usize> = if let Some(tag) = s.tag {
         t.rows
             .iter()
@@ -1636,6 +1865,9 @@ fn listing(
         t.rows.len()
     };
     if total == 0 {
+        if menu_point.is_some() {
+            t.selected.clear();
+        }
         let text = if t.loading() {
             "Чтение папки…"
         } else if let Some(err) = t.error.as_deref() {
@@ -1676,6 +1908,12 @@ fn listing(
                 let area = rect(rr.left() + col as f32 * width, rr.top(), width, rh)
                     .shrink2(if gallery { vec2(4., 4.) } else { vec2(4., 0.) });
                 let resp = ui.interact(area, ui.id().with(("entry", i)), Sense::click());
+                if menu_point.is_some_and(|p| area.contains(p)) {
+                    on_entry = true;
+                    if !t.selected.contains(&i) {
+                        t.select(pos, false, false);
+                    }
+                }
                 if resp.clicked() || resp.double_clicked() {
                     let m = ui.input(|s| s.modifiers);
                     t.select(pos, m.command, m.shift && s.tag.is_none());
@@ -1790,5 +2028,8 @@ fn listing(
             }
         }
     });
+    if menu_point.is_some() && !on_entry {
+        t.selected.clear();
+    }
     open
 }
